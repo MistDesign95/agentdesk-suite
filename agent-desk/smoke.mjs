@@ -29,7 +29,7 @@ Object.assign(env, {
   AGENT_DESK_QUEUES_DIR: path.join(temp, 'queues')
 });
 const cli = (...args) => execFileSync(process.execPath, ['desk.mjs', ...args], {
-  cwd, env, encoding: 'utf8', timeout: 10000, windowsHide: true
+  cwd, env, encoding: 'utf8', timeout: 10000, windowsHide: true, stdio: 'pipe'
 });
 const request = (route, headers, body) => fetch(url + route, {
   headers, redirect: 'error', signal: AbortSignal.timeout(5000),
@@ -57,12 +57,14 @@ try {
   assert.equal((await request('/mcp', {}, list)).status, 401);
   assert.equal((await request('/mcp', web, list)).status, 401);
   const { result: { tools } } = await (await request('/mcp', client, list)).json();
-  for (const name of ['desk_join', 'desk_read_task', 'desk_reply', 'desk_pits']) assert.ok(tools.some(t => t.name === name));
+  for (const name of ['desk_join', 'desk_read_task', 'desk_reply', 'desk_pits',
+    'desk_shot', 'desk_flow', 'desk_card', 'desk_note', 'desk_deliver']) assert.ok(tools.some(t => t.name === name), name);
   assert.equal((await request('/api/groups', client, { name: 'test' })).status, 403);
   cli('register', '--name', 'writer', '--wake', 'D');
   const { group } = await (await request('/api/groups', web, { name: 'test', members: ['writer'] })).json();
   const seat = group.id + '/writer';
   cli('join', seat);
+  assert.throws(() => cli('shot', seat, 's01'), /没有绑定台账项目/);
   const route = '/api/groups/' + group.id + '/messages';
   assert.ok((await request(route, web, { text: '@writer ping' })).ok);
   assert.match(cli('inbox', seat), /T1/);

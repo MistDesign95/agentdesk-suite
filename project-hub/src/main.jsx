@@ -287,10 +287,10 @@ function App() {
               {!cur.sample && !isLib && cur.中台 && (() => {
                 const h = cur.中台;
                 return (
-                  <Pop className={`phq${h.中台 ? ' has' : ''}`} title="项目调度" label={<>{h.中台 ? `中台 · ${h.中台}` : '中台'}<Icon n="chev" size={12} /></>} open={menu === 'phq'} onToggle={() => setMenu(menu === 'phq' ? null : 'phq')}>
+                  <Pop className={`phq${h.中台 ? ' has' : ''}`} title="中台与旧工作包记录" label={<>{h.中台 ? `中台 · ${h.中台}` : '中台'}<Icon n="chev" size={12} /></>} open={menu === 'phq'} onToggle={() => setMenu(menu === 'phq' ? null : 'phq')}>
                     <div className="hqbox">
-                      <div className="hqh">{h.中台 ? <>中台：<b>{h.中台}</b></> : <>还没有中台</>}</div>
-                      <div className="mnote">中台负责拆包、匹配专家、派活和返工；收尾等用户明确同意。</div>
+                      <div className="hqh">{h.中台 ? <>中台：<b>{h.中台}</b></> : <>未登记旧工作包中台</>}</div>
+                      <div className="mnote">镜头制由你分派和验收，中台只记账。旧工作包可在下方查调度记录。</div>
                       <button className="mitem" onClick={() => { setMenu(null); setRoutingOn(true); }}><span className="mt">调度记录</span></button>
                     </div>
                   </Pop>

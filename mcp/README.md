@@ -13,7 +13,7 @@
 
 ## 分发边界
 
-本目录提供自制的桥接、客户端和转换工具。扩展 `cinema4d/src/manifest.json` 的 MIT 标识沿用该扩展自身声明，仅适用于对应扩展。以下组件由使用者依照各自授权单独配置。
+本目录的自制桥接、客户端和转换工具随套件采用 [MIT 许可证](../LICENSE)。扩展 `cinema4d/src/manifest.json` 的 MIT 标识沿用该扩展自身声明，仅适用于对应扩展。以下组件由使用者依照各自授权单独配置。
 
 - 原生 Cinema 4D 接口、旧版 `ttiimmaacc/cinema4d-mcp` 服务端、`@kumoproductions/mcp-aftereffects` 以及 Photoshop、Spine、MD、AE 宿主。
 - 桌面操作可选用客户端原生功能，或按第三方 `RS-Nocsi/codex-cua-mcp` 的安装说明独立配置。桌面桥具备屏幕读取与输入权限，按需启用，不应向其他用户共享。
@@ -21,7 +21,7 @@
 
 ## 安装与配置
 
-以下命令从本目录执行。建议 Node.js 22 或更高版本，Python 3.12 和独立虚拟环境。只安装拟使用的组件。宿主、原生插件和第三方服务请按各自授权安装。空目录启动不需要拷贝他人的配置、账户或缓存。
+以下命令从本目录执行。套件统一使用 Node.js 24+。需要 Python 的组件建议使用 Python 3.12 和独立虚拟环境。只安装拟使用的组件。宿主、原生插件和第三方服务请按各自授权安装。空目录启动不需要拷贝他人的配置、账户或缓存。
 
 ```powershell
 python -m venv .venv

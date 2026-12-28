@@ -60,6 +60,11 @@ function fieldsAndSections(letter, opt, p) {
 
 const HELP = `视觉工作室 hub —— 常用命令（-p 后面写项目名；在项目文件夹里运行可省略）
 
+镜头制（从使用说明.md 开始）
+  用户在绑定项目的 Desk 群里点名执行者。中台只记账，不派活。新项目无需工作包。
+  desk shot <席位> s01 读镜头包，desk deliver 交活，desk note 补录，desk flow 查工程流转。
+  在套件根目录用 node agent-desk/desk.mjs 调用以上 desk 命令。
+
 开工 / 交接
   hub list [--all]                           列出协作项目（按 进行中 / 已完成 / 已归档 分组；已归档默认只列名字）
   hub anchor show -p 项目                       查看已停用的防偏移历史
@@ -111,7 +116,7 @@ const HELP = `视觉工作室 hub —— 常用命令（-p 后面写项目名；
                                              记一条检查（只增不删）。执行人记的算自查，写了 --命令 算脚本，别人记的算审核
   hub check V007 -p 项目                      看这一版的检查；工作包的验收在 hub brief W07 里
   hub review V007 -p 项目                     审核单（工具生成：要求、完成标准、产物）；--口令 只出给审核会话的那一行
-中台（PROTOCOL-中台.md；用户说「你现在是项目中台」才用）
+旧工作包的调度与审核命令（用户指定沿用时使用，镜头制见 PROTOCOL-中台.md）
   hub takeover -p 项目 --by 名字                      接班一个项目（不是接某个包）：接已有中台的班；未登记中台时只读项目接班资料
   hub hq 交班 --轮数 10 [--开始写 8] [--宽限 2] --原话 "用户的话" --by 名字   改中台交班轮数（用户定）；不带数字看现在的设置
   hub hq on [--默认执行 Codex] -p 项目 --by 名字   登记为这个项目的中台（默认执行者 Codex，别的算专家）；hub hq -p 项目 看中台状态（等你的、直接做的、每个包到哪一步）
@@ -123,7 +128,7 @@ const HELP = `视觉工作室 hub —— 常用命令（-p 后面写项目名；
   hub review-import V007 --文件 输出.txt --审核人 DSH审核 --模型 … --会话 <审核会话编号> -p 项目 --by 中台   按原文导入审核结论（格式不合格不导，续问补齐）
   hub rework W03 -p 项目 --by 中台                没过的项整理成返工单交回执行人
   hub rework W03 --整体 --范围 "受影响部位" --判法 "下一轮怎么判"（停改用 --停改 --依据 "理由"）
-  登记中台可直接拆包、选专家、派活、返工；工作包收尾须带 --用户同意
+  旧工作包按用户明确的分工登记，收尾须带 --用户同意
 台账自检（查规矩守没守、有没有用，不看活；到点了 hub hq / hub new 会提醒）
   hub audit -p 项目 > 自检单.md               出台账自检单，交给审核端（DSH 不带审核章程）；hub audit status -p 项目 看到点没
   hub audit-import --文件 输出.txt --审核人 DSH审核 --模型 … --会话 … -p 项目 --by 你   按原文导入（格式不对不导，续问补齐）
@@ -222,6 +227,8 @@ const HELP = `视觉工作室 hub —— 常用命令（-p 后面写项目名；
   hub save-version "说明" --by …              存一份能用的版本   |  hub versions  |  hub rollback [版本]
   hub serve [--open]                          启动看板`;
 
+// 仅 new V 的建卡前校验失败返回 65，供 Desk 安全地清理本次复制件。
+let validatingVersion = false;
 async function main() {
   const [command, ...rest] = process.argv.slice(2);
   const { pos, opt } = parseArgs(rest);
@@ -526,6 +533,7 @@ async function main() {
       console.log(pointerLine(p, pos[0])); break;
     }
     case 'new': {
+      validatingVersion = pos[0] === 'V';
       const by = needBy(opt); const p = P(); const letter = toLetter(pos[0]);
       if (letter === 'H') throw new Error('交班用 hub handoff');
       if (letter === 'F') throw new Error('项目反馈待办用 hub fb（开新一轮：hub fb new，只在用户说开时）');
@@ -584,6 +592,7 @@ async function main() {
           if (!lineSpec && specOpt && specOpt.length < 6) throw new Error('审阅规格写具体：看什么、格式尺寸、哪几帧、跟谁对照');
         }
       }
+      validatingVersion = false;
       let c = S.createCard(p, letter, { fields, sections, sources, by });
       if (letter === 'V' && c.fields.线) {
         const ln = S.tryReadCard(p, String(c.fields.线).toUpperCase());
@@ -1317,4 +1326,4 @@ function boardRpc(op, args) {
 }
 const NUDGE_CMDS = new Set(['new', 'set', 'note', 'propose', 'pack', 'claim', 'done', 'check', '检查', 'exp', '经验', 'ae-diff', 'checkpoint', 'restore', 'line', 'line-edit']);
 
-main().catch(e => { console.error(`✗ ${e.message}`); process.exitCode = 1; });
+main().catch(e => { console.error(`✗ ${e.message}`); process.exitCode = validatingVersion ? 65 : 1; });

@@ -1495,14 +1495,20 @@ let hubLookup = null;
     return q('SELECT * FROM messages WHERE gid=? ORDER BY id').all(gid).map(fmtMsgLine).join('\n');
   }
 
-  function reply(seat, { text, task, files = [], ask = false, progress = false, failed = false, to = '', brief = '', rigSpec = '', psd = '', version = '' }) {
+  function checkReply(seat, task) {
     const { gid, agent, mem } = parseSeat(seat);
     if (!task && permsOf(mem).readonly) throw new Error('你的席位是只读：只能回复派给你的单（带 --task）');
     let t = null;
     if (task) {
       t = q('SELECT * FROM tasks WHERE id=?').get(parseT(task));
       if (!t || t.gid !== gid || t.agent !== agent) throw new Error(`${task} 不是派给你的`);
+      if (t.status === 'cancelled') throw new Error(task + ' 已取消，不能继续回复或交活');
     }
+    return { gid, agent, t };
+  }
+
+  function reply(seat, { text, task, files = [], ask = false, progress = false, failed = false, to = '', brief = '', rigSpec = '', psd = '', version = '' }) {
+    const { gid, agent, t } = checkReply(seat, task);
     const toList = (Array.isArray(to) ? to : String(to || '').split(/[,，、\s]+/)).map(s => String(s).replace(/^@/, '').trim()).filter(Boolean);
     brief = String(brief ?? '').trim();
     if (toList.length && !brief) throw new Error('--to 要配 --brief：写清交给对方做什么');
@@ -1886,7 +1892,7 @@ let hubLookup = null;
     postMessage, listMessages, getMessage, wait, inboxFor, readTask, readSince, readMsgs, readAll, reply, join, handoff, resume, handoffText, fileInfoFor,
     ingest, registerPath, attach, filesDir, getFile, listFiles, inbox, resolveInbox, statusText, snapshot, members, stopChain, extendChain,
     retryWake, listWakes, wakeStats, wakeSweep, maybeWake, testSay, setClientTag, clientRecord, editMessage, recallMessage, softwarePits, projectPitsOut, setHubLookup, setExpertLookup, listTodos, addTodo, updateTodo, deleteTodo, agentAddTodo,
-    parseSeat, touch, shotMentions, findDelivery, saveDelivery };
+    parseSeat, touch, checkReply, shotMentions, findDelivery, saveDelivery };
 }
 
 export function fmtSize(n) { if (n == null) return '?'; const u = ['B', 'KB', 'MB', 'GB']; let i = 0; while (n >= 1024 && i < 3) { n /= 1024; i++; } return (i ? n.toFixed(1) : n) + ' ' + u[i]; }

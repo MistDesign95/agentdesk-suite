@@ -310,7 +310,7 @@ function editRole(g, m) {
   const f = el('form', { class: 'form' });
   const p = m.perms || {};
   f.innerHTML = `<div class="muted small">${esc(m.seat)} · ${esc(m.label)}。一个会话一个席位；职位按群设置。</div>
-  <label><span>职位（可选预设，也可以自己填；别人可以用 @职位 点名）</span><input type="text" name="role" list="rolePresets" maxlength="16" placeholder="如 审核、AE执行"></label>
+  <label><span>职位（可选预设，也可以自己填；别人可以用 @职位 点名）</span><input type="text" name="role" list="rolePresets" maxlength="16" placeholder="如 s01（默认镜号）、审核"></label>
   <datalist id="rolePresets">${rolePresets().map(r => `<option value="${esc(r)}"${ROLE_PRESETS.includes(r) ? '' : ' label="台账专家"'}>`).join('')}</datalist>
   <label><span>软件分组（这个席位主要操作哪个软件；群里人多时成员按分组排）</span><input type="text" name="team" list="teamPresets" maxlength="16" placeholder="如 AE、C4D、Spine"></label>
   <datalist id="teamPresets">${teamPresets().map(r => `<option value="${esc(r)}">`).join('')}</datalist>
@@ -458,7 +458,7 @@ function agentPicker(exclude = []) {
   const names = all.filter(a => !a.retired), retired = all.filter(a => a.retired);
   const box = el('div');
 
-  box.innerHTML = `<div class="pick">${names.map(a => `<div class="pick-row"><label class="check"><input type="checkbox" value="${esc(a.name)}"> <span class="sdot" style="background:${esc(a.color)}"></span>${esc(a.label)} <span class="muted small">${esc(a.name)}</span></label><input type="text" class="pick-role" data-role="${esc(a.name)}" list="pickRolePresets" placeholder="职位（可选）" maxlength="16" disabled><button type="button" class="pick-del" data-del="${esc(a.name)}" title="从名单移除 ${esc(a.label)}（不删记录、旧消息照常显示，可恢复）">移除</button></div>`).join('') || '<span class="muted small">还没有 agent 登记过</span>'}</div>
+  box.innerHTML = `<div class="pick">${names.map(a => `<div class="pick-row"><label class="check"><input type="checkbox" value="${esc(a.name)}"> <span class="sdot" style="background:${esc(a.color)}"></span>${esc(a.label)} <span class="muted small">${esc(a.name)}</span></label><input type="text" class="pick-role" data-role="${esc(a.name)}" list="pickRolePresets" placeholder="职位如 s01" maxlength="16" disabled><button type="button" class="pick-del" data-del="${esc(a.name)}" title="从名单移除 ${esc(a.label)}（不删记录、旧消息照常显示，可恢复）">移除</button></div>`).join('') || '<span class="muted small">还没有 agent 登记过</span>'}</div>
   ${retired.length ? `<details class="pick-retired"><summary class="muted small">已移除 ${retired.length} 个 · 点开可恢复</summary><div class="pick-retired-list">${retired.map(a => `<span class="pick-ret"><span class="sdot" style="background:${esc(a.color)}"></span>${esc(a.label)} <span class="muted small">${esc(a.name)}</span><button type="button" class="btn ghost small" data-restore="${esc(a.name)}">恢复</button></span>`).join('')}</div></details>` : ''}
   <label style="display:block;margin-top:8px"><span class="muted small">软件分组（可选）：这次拉进来的人都归到这个分组，比如一批 AE 会话填 AE</span><input type="text" data-team list="pickTeamPresets" maxlength="16" placeholder="如 AE、C4D、Spine"></label>
   <label style="display:block;margin-top:8px"><span class="muted small">还没登记的 agent：填它将来用的名字（小写，逗号分隔），入群口令里会带上登记步骤</span><input type="text" data-new placeholder="比如 writer, reviewer"></label>`;

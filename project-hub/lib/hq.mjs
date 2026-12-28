@@ -147,13 +147,16 @@ export function hqBrief(p, { max = 6000 } = {}) {
   const out = [];
   out.push(`# 中台状态：项目「${proj.名称 || p.name}」｜${now()}`);
   out.push(`项目文件夹：${p.root}`);
-  out.push(`中台：${info.中台 || '（没登记：hub hq on -p … --by 你）'}${info.开始 ? `（${short(info.开始)} 起）` : ''}｜拆包、专家、派活、返工可直接做；收尾需要用户同意`);
-  out.push(`执行：默认 ${info.默认执行}（每个包另开一个会话）｜本项目已用专家：${info.专家.join('、') || '尚无'}（全局档案见下一行）`);
+  out.push('镜头制由用户安排制作和验收。中台只记账，不派活。用 desk shot 读镜头包，desk flow 核对来源，desk note 补录事实。');
+  if (!W.length && !info.中台) {
+    out.push('', intakeQueueText(p), '', '核对需求、版本和待确认项。新项目无需登记工作包中台。详见 PROTOCOL-中台.md。');
+    return out.join('\n').slice(0, max);
+  }
+  out.push('', '## 旧工作包记录（仅在用户明确沿用旧流程时使用，分工与返工由用户决定）');
+  out.push(`登记中台：${info.中台 || '无'}｜默认执行：${info.默认执行}｜已用专家：${info.专家.join('、') || '尚无'}`);
   try { out.push(hqExpertLine(info)); } catch {}
-  out.push('派活前先匹配：普通子代理 / 已有专家 / 缺口新建试用专家；hub expert 查档案，dispatch --依据 记录选择理由。专业任务首次即可评估，别等反复失败。');
-  out.push('中台定位：调度专家。积累任务拆分、选人、依赖/资源安排和交接能力；以用户介入、漏传需求、角色失配、返工及等待成本复盘，专业质量引用审核/用户原话。');
   out.push('用户在聊天里对某一版说了「可以 / 不对」：当场 hub verdict V.. 认可|需修改 --原话 "原话"（代记用户结论）；用户要换某条线每版给他看的东西：hub line-spec L.. "新规格" --原话 "原话"。');
-  out.push('职责边界：中台没有审核权，即使成果明显错误或不可用也不能判断通过/否决、不能亲自写方法反馈。按用户原话、独立审核结论和既定流程调度；需复审就交独立美术总监/技术总监等专家，结果原文回中台。');
+  out.push('职责边界：中台没有审核权，即使成果明显错误或不可用也不能判断通过/否决、不能亲自写方法反馈。按用户原话和独立审核结论记账，需复审时由用户指定审核人。');
   try { out.push(dispatchGuidance(), '', routingBrief(p)); } catch (e) { out.push('调度记录读取异常：' + e.message); }
   out.push('', intakeQueueText(p));
   const yours = stages.filter(s => s.谁 === '你');
@@ -176,7 +179,7 @@ export function hqBrief(p, { max = 6000 } = {}) {
 
   let ad = null; try { const st = auditSettings(); if (!(st.自动 && st.审核端)) ad = auditDue(p, { all }); } catch {}
   const audit = ad && ad.due;
-  out.push('', `## 直接做（${doNow.length + (audit ? 1 : 0)}）`);
+  out.push('', `## 旧流程待处理（${doNow.length + (audit ? 1 : 0)}）`);
   if (!doNow.length && !audit) out.push('（没有）');
   for (const s of doNow) out.push(L(s, cmd(s)));
   if (audit) out.push(`- ${auditDueText(p, ad)}`);
@@ -192,7 +195,7 @@ export function hqBrief(p, { max = 6000 } = {}) {
   if (loose.length > 12) out.push(`  …还有 ${loose.length - 12} 条`);
   out.push('', `规矩：${path.join(TOOL_DIR, 'PROTOCOL-中台.md')}。工作包细节：hub brief W.. -p "${p.root}"。不读聊天记录、工程和日志。`);
   let text = out.join('\n');
-  if (text.length > max) text = text.slice(0, max - 40) + '\n…（太长截断了：工作包很多时先处理「等你」和「直接做」）';
+  if (text.length > max) text = text.slice(0, max - 40) + '\n…（太长截断了：工作包很多时先处理「等你」和「旧流程待处理」）';
   return text;
 }
 
