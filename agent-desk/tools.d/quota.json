@@ -1,0 +1,17 @@
+{
+  "id": "quota",
+  "label": "额度看板",
+  "description": "Quota Board 本地看板（选装）",
+  "open": {
+    "type": "url",
+    "target": "http://127.0.0.1:17799/"
+  },
+  "health": {
+    "type": "http",
+    "url": "http://127.0.0.1:17799/"
+  },
+  "widget": {
+    "kind": "quota-board",
+    "url": "http://127.0.0.1:17799/api/providers"
+  }
+}

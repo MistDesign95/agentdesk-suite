@@ -1,0 +1,11 @@
+{
+  "port": 18400,
+  "dataDir": "data",
+  "bigFileMB": 500,
+  "readSinceKB": 12,
+  "staleMin": 20,
+  "stuckMin": 10,
+  "undeliveredSec": 15,
+  "autoSheet": false,
+  "enableCodexWake": false
+}

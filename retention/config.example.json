@@ -1,0 +1,27 @@
+{
+  "environment": "local",
+  "destination": "./retention/.local/objects-store",
+  "projectDiscovery": {
+    "root": "./project-hub/.local/projects",
+    "hubName": "_hub"
+  },
+  "projectRules": [
+    {
+      "category": "ledger",
+      "paths": [
+        "项目.md",
+        "卡/**",
+        "线/**",
+        "收尾/复盘.md",
+        "收尾/候选.json",
+        "经验.md",
+        "开工经验.json"
+      ],
+      "textMaxBytes": 5242880,
+      "imageMaxBytes": 0
+    }
+  ],
+  "globalExclusions": {
+    "credentialFilenameRegex": "(^\\.|auth|token|key|secret|credential|password|密码|密钥|令牌|账号)"
+  }
+}

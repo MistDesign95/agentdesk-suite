@@ -1,0 +1,9 @@
+.local/
+node_modules/
+app/board.js
+app/board.css
+.env*
+*.tmp
+*.log
+_hub/
+_versions/

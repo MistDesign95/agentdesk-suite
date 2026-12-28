@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "app": {
+    "name": "quota-board",
+    "port": 17799,
+    "requestLog": false
+  },
+  "providers": [
+    {
+      "id": "local",
+      "name": "手动额度",
+      "kind": "manual",
+      "adapter": "manual",
+      "refreshSec": 0
+    }
+  ]
+}

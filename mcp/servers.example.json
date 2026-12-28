@@ -1,0 +1,34 @@
+{
+  "mcpServers": {
+    "cinema4d": {
+      "command": "node",
+      "args": [
+        "<MCP_DIR>/cinema4d/src/server/index.js"
+      ]
+    },
+    "marvelous_designer": {
+      "command": "<VENV_PYTHON>",
+      "args": [
+        "-I",
+        "-B",
+        "-u",
+        "<MCP_DIR>/marvelous/server.py"
+      ]
+    },
+    "photoshop_spine": {
+      "command": "<VENV_PYTHON>",
+      "args": [
+        "-I",
+        "-B",
+        "-u",
+        "<MCP_DIR>/photoshop-spine/server.py"
+      ]
+    },
+    "aftereffects": {
+      "command": "node",
+      "args": [
+        "<MCP_DIR>/ae-mcp/node_modules/@kumoproductions/mcp-aftereffects/dist/index.js"
+      ]
+    }
+  }
+}

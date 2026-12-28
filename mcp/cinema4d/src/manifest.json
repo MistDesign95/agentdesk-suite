@@ -1,0 +1,63 @@
+{
+  "manifest_version": "0.3",
+  "name": "cinema4d-bridge",
+  "display_name": "Cinema 4D 本机桥",
+  "version": "1.0.0",
+  "description": "Cinema 4D MCP loopback adapter for stdio clients.",
+  "author": {
+    "name": "Claude (Cowork)"
+  },
+  "license": "MIT",
+  "server": {
+    "type": "node",
+    "entry_point": "server/index.js",
+    "mcp_config": {
+      "command": "node",
+      "args": [
+        "${__dirname}/server/index.js"
+      ],
+      "env": {
+        "C4D_MCP_URL": "${user_config.url}",
+        "C4D_MCP_TOKEN_FILE": "${user_config.token_file}"
+      }
+    }
+  },
+  "tools_generated": true,
+  "tools": [
+    {
+      "name": "c4d_bridge_status",
+      "description": "查看 Cinema 4D MCP 桥的连接状态（地址、token、能否连上）"
+    }
+  ],
+  "keywords": [
+    "cinema4d",
+    "c4d",
+    "maxon",
+    "3d",
+    "mcp"
+  ],
+  "compatibility": {
+    "platforms": [
+      "win32",
+      "darwin"
+    ],
+    "runtimes": {
+      "node": ">=18.0.0"
+    }
+  },
+  "user_config": {
+    "url": {
+      "type": "string",
+      "title": "C4D MCP 地址",
+      "description": "一般不用改。C4D 设置里改过端口才需要改。",
+      "default": "http://127.0.0.1:5556/mcp",
+      "required": false
+    },
+    "token_file": {
+      "type": "file",
+      "title": "token 文件（可不填）",
+      "description": "留空会自动找 %APPDATA%\\Maxon\\<C4D 版本>\\prefs\\mcp\\token 里最新的一个。",
+      "required": false
+    }
+  }
+}

@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Spine 绑定校准</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" type="module"></script>
+</head>
+<body>
+  <header class="app-header">
+    <div class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></div>
+    <div class="project">
+      <h1>Spine 绑定校准</h1>
+      <p id="document-name">正在读取 PSD…</p>
+    </div>
+    <div class="actions">
+      <span id="document-state" aria-live="polite">正在加载</span>
+      <button class="primary" id="confirm" disabled>保存确认版 <span aria-hidden="true">↗</span></button>
+    </div>
+  </header>
+  <main>
+    <aside class="layers" aria-label="PSD 图层">
+      <div class="panel-heading">
+        <h2>PSD 图层</h2><span id="layer-count"></span>
+      </div>
+      <label class="search"><span aria-hidden="true">⌕</span><input id="filter" type="search" aria-label="筛选 PSD 图层" placeholder="筛选图层"></label>
+      <div class="layer-list" id="layer-list"></div>
+    </aside>
+    <section class="workspace" aria-label="PSD 画布">
+      <div class="toolbar">
+        <div class="segments" id="modes" aria-label="图层显示">
+          <button type="button" data-mode="all" aria-pressed="true">全部</button>
+          <button type="button" data-mode="reference" aria-pressed="false">半透明参考</button>
+          <button type="button" data-mode="solo" aria-pressed="false">仅选中层</button>
+        </div>
+        <div class="view-actions">
+          <select id="focus-target" aria-label="聚焦到">
+            <option value="">聚焦到…</option>
+            <option value="group">当前组</option>
+            <option value="layer">选中层</option>
+            <option value="bone">选中骨</option>
+          </select>
+          <button type="button" id="show-heatmap" aria-pressed="true" title="在画布上显示权重热力图（joint/chain 渐变，rigid 单色）">热力图</button>
+          <button type="button" id="show-bones" aria-pressed="true">骨骼</button>
+          <button type="button" id="move-children" aria-pressed="false" title="拖动骨身整体平移时，是否带动所有子骨一起移动（默认只移当前骨）">带子骨</button>
+          <button type="button" id="fit">适合画布</button>
+        </div>
+      </div>
+      <div id="stage" tabindex="0" aria-label="角色画布。滚轮缩放，空格拖动平移，Alt 点击选择叠层">
+        <canvas id="canvas"></canvas>
+        <div id="overlap" class="overlap" hidden></div>
+        <p id="loading" role="status">正在读取图层像素…</p>
+        <p id="placement-hint" role="status" hidden></p>
+        <div id="heatmap-legend" class="heatmap-legend" hidden></div>
+        <div class="zoom">
+          <button type="button" id="zoom-out" aria-label="缩小">−</button>
+          <output id="scale" aria-label="画布比例">—</output>
+          <button type="button" id="zoom-in" aria-label="放大">+</button>
+        </div>
+      </div>
+      <div class="canvas-status"><span id="canvas-info"></span><span>Alt 点选叠层 · 拖骨身整根平移 · 空格拖动 · 滚轮缩放 · Ctrl+Z 撤销</span><output id="position">—</output></div>
+    </section>
+    <aside class="inspector" aria-label="骨骼和属性">
+      <section class="hierarchy">
+        <div class="panel-heading">
+          <h2>骨骼层级</h2><button id="add-bone" class="compact" title="在画布上拖出骨骼">＋ 新建</button>
+        </div>
+        <div class="bone-list" id="bone-list"></div>
+      </section>
+      <section class="properties">
+        <div class="panel-heading">
+          <h2 id="property-heading">属性</h2><span id="context-kind"></span>
+        </div>
+        <div id="properties"><p class="empty">选中图层或骨骼查看属性。</p></div>
+      </section>
+    </aside>
+  </main>
+  <dialog id="confirmation">
+    <div class="panel-heading"><h2>保存确认版</h2><button id="close-confirmation" aria-label="关闭">×</button></div>
+    <p id="confirm-message"></p>
+    <p id="confirm-path"></p>
+    <div class="dialog-actions"><button id="cancel-confirm">返回编辑</button><button id="save-confirmed" class="primary">确认保存</button></div>
+  </dialog>
+</body>
+</html>

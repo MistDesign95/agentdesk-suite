@@ -1,0 +1,175 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>agent desk</title>
+<link rel="icon" href="/static/icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/static/style.css">
+<link rel="stylesheet" href="/static/timeline.css">
+<link rel="stylesheet" href="/static/flow-graph.css">
+</head>
+<body>
+<header class="top">
+  <button class="icon-btn only-narrow" id="btnLeft" title="群列表">☰</button>
+  <div class="brand"><img src="/static/icon.svg" alt=""><span>agent desk</span></div>
+  <div class="spacer"></div>
+  <button class="icon-btn" id="btnReload" title="刷新页面（F5 / Ctrl+R 也可以）" aria-label="刷新">⟳</button>
+  <button class="icon-btn" id="btnNotify" title="新回复和待处理事项弹系统通知" aria-label="开启通知">🔔</button>
+  <button class="btn ghost" id="btnInbox">待你处理 <span class="badge" id="inboxCount" hidden>0</span></button>
+  <button class="icon-btn only-narrow" id="btnRight" title="文件与工具">▤</button>
+</header>
+
+<div class="layout">
+  <aside class="left" id="left">
+    <div class="left-head">
+      <input type="search" id="groupFilter" placeholder="筛选群…">
+      <button class="btn ghost newgroup" id="btnNewGroup" title="新建群" aria-label="新建群">＋</button>
+    </div>
+    <nav id="groupList"></nav>
+  </aside>
+
+  <main class="center" id="center">
+    <div class="empty" id="emptyState">
+      <h2>还没选群</h2>
+      <p>左边新建一个群，把要参与的 agent 拉进来，然后在群里 @ 它们干活。</p>
+    </div>
+    <section class="chat" id="chat" hidden>
+      <div class="ghead">
+        <div class="gtitle">
+          <div class="gname"><span id="gName"></span> <span class="gid" id="gId"></span></div>
+          <div class="gmeta" id="gMeta"></div>
+        </div>
+        <div class="members" id="members"></div>
+        <div class="gactions">
+          <button class="btn ghost" id="btnTodo" title="打开群待办">待办 <span class="badge" id="todoCount" hidden>0</span></button>
+          <button class="btn ghost" id="btnAddMember">＋ 拉人</button>
+          <button class="btn ghost" id="btnGroupSettings">设置</button>
+        </div>
+      </div>
+      <div class="notice" id="notice"></div>
+      <div class="statusbar" id="statusBar">
+        <div class="ovline" id="ovLine" hidden title="点开看群概况"></div>
+        <div class="chains" id="chains" hidden></div>
+        <div class="msgfilter" id="msgFilter"></div>
+      </div>
+      <div class="msgs" id="msgs"></div>
+      <button class="to-latest" id="toLatest" type="button" title="跳到最新消息（End）" hidden>↓ 最新消息<span class="badge" id="toLatestN" hidden>0</span></button>
+      <div class="composer" id="composer">
+        <div class="mention-pop" id="mentionPop" hidden></div>
+        <div class="composer-card">
+        <textarea id="input" rows="2" placeholder="输入消息。@名字 派活；悬停消息点「引用」；拖进文件即上传。Enter 发送，Shift+Enter 换行"></textarea>
+        <div class="screenshot-drafts" id="screenshotDrafts" aria-label="待发送截图" hidden></div>
+        <div class="composer-bar">
+          <button class="cbtn" id="btnAttach" type="button" title="附件：上传文件（复制进文件库）" aria-label="附件">📎</button>
+          <button class="cbtn" id="btnScreenshot" type="button" title="截图：全屏框选（Ctrl+Alt+A）· Shift+点击 用浏览器截图/选图" aria-label="截图">✂</button>
+          <button class="cbtn" id="btnRegister" type="button" title="登记路径：大文件只登记本机路径，不复制" aria-label="登记路径">🔗</button>
+          <button class="cbtn" id="btnQuick" type="button" title="快捷指令：常用的话一点就填进输入框（也可以开头打 /）" aria-label="快捷指令">⚡</button>
+          <span class="cbar-sep"></span>
+          <label class="check pill" title="允许被 @ 的 agent 读整个群的记录"><input type="checkbox" id="readAll"> 读全部</label>
+          <label class="check pill" title="派给两人以上时：大家各自交结论，到齐后只给收口人一张汇总单（也可以在正文写 #讨论）"><input type="checkbox" id="discuss"> 集体讨论</label>
+          <select id="discussCloser" title="收口人：汇总各方结论" hidden></select>
+          <div class="spacer"></div>
+          <span class="muted small" id="sendHint"></span>
+          <span class="muted small enter-hint">Enter 发送</span>
+          <button class="btn primary" id="btnSend">发送</button>
+        </div>
+        </div>
+        <input type="file" id="fileInput" multiple hidden>
+      </div>
+      <div class="dropzone" id="dropzone" hidden>松开即上传到文件库</div>
+    </section>
+  </main>
+
+  <aside class="right" id="right">
+    <div class="tabs" role="tablist">
+      <button class="tab active" data-tab="overview" role="tab" title="替你总结这个群正在干什么（只给你看，不发进群）">概况</button>
+      <button class="tab" data-tab="files" role="tab">文件</button>
+      <button class="tab" data-tab="tools" role="tab">工具</button>
+      <button class="tab" data-tab="hub" role="tab" hidden>台账</button>
+    </div>
+    <div class="tabpane" id="pane-overview"><div class="muted small">选一个群，这里会显示它正在干什么。</div></div>
+    <div class="tabpane" id="pane-files" hidden>
+      <label class="check small"><input type="checkbox" id="allFiles"> 显示所有群的文件</label>
+      <div id="fileList"></div>
+    </div>
+    <div class="tabpane" id="pane-tools" hidden>
+      <div id="toolList"></div>
+    </div>
+    <div class="tabpane" id="pane-hub" hidden></div>
+  </aside>
+</div>
+
+<div class="drawer" id="inboxDrawer" hidden>
+  <div class="drawer-head"><h3>待你处理</h3><button class="icon-btn" id="closeInbox" title="关闭">✕</button></div>
+  <div id="inboxList"></div>
+</div>
+
+<div class="modal" id="modal" hidden>
+  <div class="modal-box" role="dialog" aria-modal="true">
+    <div class="modal-head"><h3 id="modalTitle"></h3><button class="icon-btn" id="modalClose" title="关闭">✕</button></div>
+    <div class="modal-body" id="modalBody"></div>
+  </div>
+</div>
+
+<dialog class="hub-photo" id="hubPhoto" aria-labelledby="hubPhotoTitle">
+  <div class="modal-head">
+    <h3 id="hubPhotoTitle">台账截图</h3>
+    <button class="btn" id="hubPhotoScale" type="button" disabled>原始大小</button>
+    <button class="icon-btn" id="hubPhotoClose" type="button" aria-label="关闭图片" autofocus>✕</button>
+  </div>
+  <div class="hub-photo-stage" id="hubPhotoStage">
+    <img id="hubPhotoImage" alt="" hidden>
+    <p class="muted" id="hubPhotoStatus" role="status"></p>
+  </div>
+</dialog>
+
+<dialog class="screenshot" id="screenshot" aria-labelledby="screenshotTitle">
+  <div class="modal-head">
+    <h3 id="screenshotTitle">截图与注释</h3>
+    <button class="icon-btn" type="button" data-shot-close aria-label="关闭">✕</button>
+  </div>
+  <div class="screenshot-body">
+    <div class="screenshot-tools">
+      <button class="btn" type="button" data-shot-capture autofocus>截取屏幕</button>
+      <button class="btn" type="button" data-shot-pick>选择图片</button>
+      <input type="file" accept="image/*" data-shot-file hidden>
+      <span class="muted small" data-shot-paste>也可按 Ctrl+V 粘贴截图</span>
+    </div>
+    <div class="screenshot-tools" data-shot-markup hidden>
+      <div class="screenshot-modes" role="group" aria-label="注释工具">
+        <button class="btn" type="button" data-shot-mode="box" aria-pressed="true">矩形</button>
+        <button class="btn" type="button" data-shot-mode="arrow" aria-pressed="false">箭头</button>
+        <button class="btn" type="button" data-shot-mode="pen" aria-pressed="false">画笔</button>
+        <button class="btn" type="button" data-shot-mode="text" aria-pressed="false">文字</button>
+      </div>
+      <div class="screenshot-colors" role="group" aria-label="标注颜色">
+        <button type="button" data-shot-ink="#ef4444" style="--ink:#ef4444" aria-label="红色" title="红色" aria-pressed="true"></button>
+        <button type="button" data-shot-ink="#ff922f" style="--ink:#ff922f" aria-label="橙色" title="橙色" aria-pressed="false"></button>
+        <button type="button" data-shot-ink="#facc15" style="--ink:#facc15" aria-label="黄色" title="黄色" aria-pressed="false"></button>
+        <button type="button" data-shot-ink="#34d399" style="--ink:#34d399" aria-label="绿色" title="绿色" aria-pressed="false"></button>
+        <button type="button" data-shot-ink="#38bdf8" style="--ink:#38bdf8" aria-label="蓝色" title="蓝色" aria-pressed="false"></button>
+        <button type="button" data-shot-ink="#c084fc" style="--ink:#c084fc" aria-label="紫色" title="紫色" aria-pressed="false"></button>
+        <input type="color" value="#ef4444" title="自定义颜色" aria-label="自定义颜色" data-shot-color>
+      </div>
+      <button class="btn" type="button" data-shot-undo disabled>撤销</button>
+      <input type="text" aria-label="注释文字" placeholder="输入文字，再点击图片放置" maxlength="80" data-shot-text hidden>
+    </div>
+    <div class="screenshot-stage" data-shot-stage hidden>
+      <canvas role="img" aria-label="带注释的截图预览"></canvas>
+    </div>
+    <div class="screenshot-footer">
+      <span class="screenshot-status small" role="status" data-shot-status></span>
+      <button class="btn" type="button" data-shot-adjust hidden>调整选区</button>
+      <button class="btn" type="button" data-shot-full hidden>使用整图</button>
+      <button class="btn primary" type="button" data-shot-apply hidden>使用选区</button>
+      <button class="btn primary" type="button" data-shot-add disabled>加入消息</button>
+    </div>
+  </div>
+</dialog>
+
+<div class="popover" id="popover" hidden></div>
+<div class="toast" id="toast" hidden></div>
+<script type="module" src="/static/app.js"></script>
+</body>
+</html>

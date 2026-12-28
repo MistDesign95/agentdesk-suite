@@ -1,0 +1,158 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>额度看板 · quota-board</title>
+<style>
+  :root{
+    --bg:#0f1115; --panel:#171a21; --panel2:#1d212a; --line:#272c37;
+    --fg:#e8ecf3; --dim:#9aa4b6; --dim2:#6b7382;
+    --ok:#38d39f; --warn:#f5b942; --err:#ff6b6b; --info:#5aa9ff; --manual:#a78bfa;
+    --mono:"Cascadia Mono",Consolas,"Courier New",monospace;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.6 "Segoe UI","Microsoft YaHei",system-ui,sans-serif}
+  a{color:var(--info);text-decoration:none}
+  a:hover{text-decoration:underline}
+  header{position:sticky;top:0;z-index:5;background:rgba(15,17,21,.92);backdrop-filter:blur(8px);border-bottom:1px solid var(--line);padding:14px 22px;display:flex;align-items:center;gap:16px;flex-wrap:wrap}
+  header h1{font-size:17px;margin:0;font-weight:650;letter-spacing:.3px}
+  header .sub{color:var(--dim);font-size:12px}
+  header .grow{flex:1}
+  button{background:var(--panel2);color:var(--fg);border:1px solid var(--line);border-radius:8px;padding:6px 12px;font-size:13px;cursor:pointer}
+  button:hover{border-color:#3a4150;background:#232833}
+  button.primary{background:#1f4d3d;border-color:#2c6d55}
+  button.primary:hover{background:#255c49}
+  button:disabled{opacity:.5;cursor:default}
+  main{padding:18px 22px 60px;max-width:1280px;margin:0 auto}
+  .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(360px,1fr));gap:14px}
+  .card{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:14px 15px;display:flex;flex-direction:column;gap:10px}
+  .card .top{display:flex;align-items:flex-start;gap:10px}
+  .card h2{font-size:15px;margin:0;font-weight:640}
+  .badge{font-size:11px;padding:1px 7px;border-radius:20px;border:1px solid var(--line);color:var(--dim)}
+  .pill{font-size:11.5px;padding:2px 9px;border-radius:20px;border:1px solid;white-space:nowrap}
+  .s-ok{color:var(--ok);border-color:#1f6b52;background:#12241d}
+  .s-warn{color:var(--warn);border-color:#6b551f;background:#241f12}
+  .s-error{color:var(--err);border-color:#6b2b2b;background:#241313}
+  .s-manual{color:var(--manual);border-color:#4b3a75;background:#1c1729}
+  .s-mixed{color:#7fd4ff;border-color:#245a6b;background:#12222b}
+  .s-stale{color:var(--dim);border-color:var(--line);background:#1a1d24}
+  .s-unknown{color:var(--dim);border-color:var(--line);background:#1a1d24}
+  .meters{display:flex;flex-direction:column;gap:9px}
+  .meter .row{display:flex;justify-content:space-between;font-size:12.5px;color:var(--dim)}
+  .meter .row b{color:var(--fg);font-weight:600}
+  .track{height:7px;background:#0c0e12;border:1px solid var(--line);border-radius:6px;overflow:hidden;margin-top:5px;flex:0 0 auto}
+  .fill{height:100%;background:linear-gradient(90deg,#2f7d63,#38d39f)}
+  .fill.warn{background:linear-gradient(90deg,#8a6a20,#f5b942)}
+  .fill.err{background:linear-gradient(90deg,#8a2f2f,#ff6b6b)}
+  .fill.manual{background:linear-gradient(90deg,#4b3a75,#a78bfa)}
+  .detail{font-size:11.5px;color:var(--dim2);margin-top:3px}
+  .kv{display:grid;grid-template-columns:auto 1fr;gap:2px 10px;font-size:12.5px;border-top:1px dashed var(--line);padding-top:8px}
+  .kv dt{color:var(--dim2);white-space:nowrap}
+  .kv dd{margin:0;color:var(--fg);word-break:break-all}
+  .acts{display:flex;gap:8px;flex-wrap:wrap;margin-top:auto;padding-top:4px}
+  .acts button{font-size:12px;padding:5px 9px}
+  .note{font-size:12px;color:var(--dim);background:#12151b;border:1px solid var(--line);border-radius:8px;padding:7px 9px}
+  .note.warn{color:#f0cd8a;border-color:#5c4a1e}
+  section{margin-top:26px}
+  section>h3{font-size:14px;margin:0 0 10px;font-weight:640;letter-spacing:.3px}
+  .tabs{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px}
+  .tabs button{font-size:12px;padding:4px 10px;border-radius:20px}
+  .tabs button.active{border-color:#3f7f68;background:#16302a;color:#c9f3e4}
+  table{width:100%;border-collapse:collapse;font-size:12.5px;font-family:var(--mono)}
+  th,td{text-align:left;padding:5px 8px;border-bottom:1px solid var(--line);vertical-align:top}
+  th{color:var(--dim2);font-weight:500;font-size:11.5px}
+  td.mono{font-family:var(--mono);color:var(--dim)}
+  .logwrap{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:10px 12px;overflow:auto;max-height:420px}
+  pre{background:#0c0e12;border:1px solid var(--line);border-radius:9px;padding:11px 13px;overflow:auto;font-family:var(--mono);font-size:12.5px;margin:6px 0}
+  .cols{display:grid;grid-template-columns:repeat(auto-fit,minmax(330px,1fr));gap:12px}
+  .muted{color:var(--dim2);font-size:12px}
+  .err{color:var(--err)}
+  .empty{color:var(--dim2);font-size:12.5px;padding:8px 0}
+  dialog{background:var(--panel);color:var(--fg);border:1px solid var(--line);border-radius:12px;padding:0;width:min(560px,92vw)}
+  dialog::backdrop{background:rgba(0,0,0,.55)}
+  dialog .dbody{padding:16px 18px;display:flex;flex-direction:column;gap:10px}
+  dialog h3{margin:0;font-size:15px}
+  label{font-size:12.5px;color:var(--dim);display:flex;flex-direction:column;gap:4px}
+  input,textarea,select{background:#0c0e12;color:var(--fg);border:1px solid var(--line);border-radius:7px;padding:6px 8px;font:13px var(--mono)}
+  .drow{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+  .drow3{display:grid;grid-template-columns:1fr 1fr 1fr;gap:10px}
+  .footer{margin-top:26px;color:var(--dim2);font-size:12px;border-top:1px solid var(--line);padding-top:12px}
+  code{font-family:var(--mono);background:#0c0e12;border:1px solid var(--line);border-radius:5px;padding:0 4px;font-size:12.5px}
+</style>
+</head>
+<body>
+<header>
+  <h1>额度看板</h1>
+  <span class="sub" id="sub">加载中…</span>
+  <span class="grow"></span>
+  <button id="btnRefresh" class="primary">全部刷新</button>
+  <button id="btnAuto">自动 60s：开</button>
+</header>
+
+<main>
+  <div class="grid" id="cards"></div>
+
+  <section>
+    <h3>调用日志（按服务分类，各自目录、互不混合）</h3>
+    <div class="tabs" id="logTabs"></div>
+    <div class="logwrap">
+      <div style="display:flex;align-items:center;gap:10px;margin-bottom:6px">
+        <span class="muted" id="logMeta">—</span>
+        <span class="grow" style="flex:1"></span>
+        <select id="logDay" title="选择日期"></select>
+        <button id="logReload">重载</button>
+      </div>
+      <table>
+        <thead><tr><th style="width:170px">时间</th><th style="width:120px">事件</th><th style="width:70px">状态</th><th style="width:90px">来源</th><th>内容</th></tr></thead>
+        <tbody id="logBody"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <section>
+    <h3>本机接口</h3>
+    <p>使用 GET /api/providers 查看余额，POST /api/set 更新手填值，GET /api/logs/local 获取记录。请勿在备注中填写凭据。</p>
+  </section>
+
+  <div class="footer" id="footer">—</div>
+</main>
+
+<dialog id="dlg">
+  <div class="dbody">
+    <h3 id="dlgTitle">手填数值</h3>
+    <div class="muted" id="dlgHint">留空的项不会改动。数值会写进 <code>data/manual/&lt;服务&gt;.json</code>，并作为一条「手动条目」记进该服务的日志。<b>手填值会一直压住自动值</b>（清空才让位）。</div>
+    <div style="display:flex;gap:8px;flex-wrap:wrap">
+      <button type="button" onclick="qbPreset('monthly')">模板：月付订阅</button>
+      <button type="button" onclick="qbPreset('yearly')">模板：年付订阅</button>
+      <button type="button" onclick="qbPreset('balance')">模板：账户余额</button>
+    </div>
+    <div class="drow">
+      <label>指标名（key，如 balance / subscription）<input id="fKey" value="balance"></label>
+      <label>显示名（label）<input id="fLabel" value="账户余额"></label>
+    </div>
+    <div class="drow3">
+      <label>当前值 value<input id="fValue" placeholder="120"></label>
+      <label>单位 unit<input id="fUnit" placeholder="元 / 分 / 次 / 天"></label>
+      <label>剩余量 remaining<input id="fRemaining" placeholder="24"></label>
+    </div>
+    <div class="drow3">
+      <label>百分比 %（可选）<input id="fPercent" placeholder="30"></label>
+      <label>重置/到期时间 resetAt（可选）<input id="fReset" placeholder="YYYY-MM-DDT00:00:00"></label>
+      <label>周期天数（算百分比用，可选）<input id="fPeriod" placeholder="30 / 365"></label>
+    </div>
+    <div class="drow">
+      <label>备注 detail（可选，显示在指标下方）<input id="fDetail" placeholder="月度续费 / 从官网抄的"></label>
+      <label>该服务的备注 note（可选）<input id="fNote" placeholder="整张卡片下方的提示语"></label>
+    </div>
+    <label>附加信息 watched（每行 key=value，可选）<textarea id="fWatched" rows="2" placeholder="套餐=plus&#10;到期日=YYYY-MM-DD"></textarea></label>
+    <div style="display:flex;gap:8px;justify-content:flex-end">
+      <button id="dlgCancel">取消</button>
+      <button id="dlgSave" class="primary">保存</button>
+    </div>
+  </div>
+</dialog>
+
+<script src="app.js"></script>
+</body>
+</html>

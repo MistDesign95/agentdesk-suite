@@ -1,0 +1,23 @@
+{
+  "name": "project-hub",
+  "private": true,
+  "type": "module",
+  "description": "Project Hub · 本地文件台账与看板",
+  "scripts": {
+    "build": "node src/build.mjs",
+    "selftest": "node test/selftest.mjs",
+    "start": "node server.mjs",
+    "test": "node test/selftest.mjs"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2",
+    "react": "19.2.8",
+    "react-dom": "19.2.8",
+    "d3-selection": "3.0.0",
+    "d3-zoom": "3.0.0",
+    "d3-transition": "3.0.1"
+  },
+  "engines": {
+    "node": ">=24"
+  }
+}
