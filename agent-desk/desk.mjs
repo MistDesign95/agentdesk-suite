@@ -16,12 +16,14 @@ const HELP = `agent desk 命令行   node "${path.join(DIR, 'desk.mjs')}" <命�
   register --name <名> --mode resident --wake A|B|C|D|E [--label …] [--client …] [--open-hint …] [--quota <额度看板id>] [--color #hex] [--update]
            [--wake-timeout 120]
                                  E = 唤起：需手动启用固定 Codex 适配器；返回 0 = 已投递，非 0 = 拒绝（stderr 写原因）；领单才算成功
-  join <席位> [--client …] [--title desk·S01·群名] [--takeover] [--session <客户端会话ID>]
+  join <席位> [--client …] [--title desk·S01·群名] [--takeover] [--session <客户端会话ID>] [--provision <管家代建单号>]
                                  --takeover = 新会话接班：结束旧窗口守候（它退出码 4），打印恢复信息
 
 接班
   resume <席位>                  恢复入口：没交的单、对话链、接班留言、读取位置、该用的标题
   handoff <席位> (--text "…" | --text-file <文件>)   上下文快满 / 要关窗口前写接班留言
+  rotate <席位> [--handoff "…" | --handoff-file <文件>] [--reason "…"] [--cwd <工作目录>]
+                                 Codex 自接班，须另行启用会话管理。注意区分投递与实际领单
 
 测试
   test-say <席位> --text "…"     测试口：模拟用户发一条（照用户规则派活），标明由你代发。agent 不能用网页接口冒充用户
@@ -97,11 +99,21 @@ function token() {
   catch { die('读不到令牌 ' + path.join(DATA, 'token.txt') + '。agent desk 服务还没启动过？'); }
 }
 function die(msg, code = 1) { console.error(msg); process.exit(code); }
+const callerThreadId = () => String(process.env.CODEX_THREAD_ID || process.env.ANTIGRAVITY_CONVERSATION_ID || '').trim();
+const isSubagentEnv = () => {
+  const cid = String(process.env.ANTIGRAVITY_CONVERSATION_ID || '').trim().toLowerCase();
+  const rid = String(process.env.ANTIGRAVITY_ROOT_CONVERSATION_ID || '').trim().toLowerCase();
+  return !!(cid && rid && cid !== rid);
+};
 async function call(tool, args, { timeoutMs = 120000 } = {}) {
   let r;
+  const headers = { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token() };
+  const threadId = callerThreadId();
+  if (threadId) headers['X-Desk-Thread-Id'] = threadId;
+  if (isSubagentEnv()) headers['X-Desk-Subagent'] = '1';
   try {
-    r = await fetch(BASE + '/api/agent/call', { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token() },
-      body: JSON.stringify({ tool, args }), signal: AbortSignal.timeout(timeoutMs) });
+    r = await fetch(BASE + '/api/agent/call', { method: 'POST', headers,
+      redirect: 'error', body: JSON.stringify({ tool, args }), signal: AbortSignal.timeout(timeoutMs) });
   } catch (e) { throw Object.assign(new Error(`连不上 agent desk（${BASE}）：${e.cause?.code || e.message}`), { offline: true }); }
   const j = await r.json().catch(() => ({}));
   if (!j.ok) throw new Error(j.error || ('HTTP ' + r.status));
@@ -116,11 +128,19 @@ try {
   switch (cmd) {
     case undefined: case 'help': case '-h': case '--help': console.log(HELP); break;
     case 'ping': { const r = await fetch(BASE + '/api/ping').then(r => r.json()).catch(() => null); console.log(r?.app === 'agent-desk' ? `在线 ${BASE}（${r.version}）` : '不在线'); if (r?.app !== 'agent-desk') process.exit(1); break; }
-    case 'register': console.log(await call('desk_register', { name: need(opt.name, ' --name'), label: opt.label, client: opt.client, mode: opt.mode || 'resident', wake: need(opt.wake, ' --wake'),
+    case 'register':
+      if (opt['wake-cmd'] || opt['wake-cmd-file']) die('仅支持内置的固定唤醒适配器');
+      console.log(await call('desk_register', { name: need(opt.name, ' --name'), label: opt.label, client: opt.client, mode: opt.mode || 'resident', wake: need(opt.wake, ' --wake'),
       open_hint: opt['open-hint'], open_link: opt['open-link'], quota_provider: opt.quota, color: opt.color, update: !!opt.update,
       wake_timeout_sec: opt['wake-timeout'] ? Number(opt['wake-timeout']) : undefined })); break;
     case 'join': console.log(await call('desk_join', { seat: need(pos[0], '席位'), client: opt.client === true ? '' : opt.client, title: opt.title === true ? '' : opt.title, takeover: !!opt.takeover,
-      session: typeof opt.session === 'string' ? opt.session : '' })); break;
+      session: typeof opt.session === 'string' ? opt.session : callerThreadId(),
+      provision: typeof opt.provision === 'string' ? opt.provision : '' })); break;
+    case 'rotate': {
+      const ho = typeof opt.handoff === 'string' ? opt.handoff : opt['handoff-file'] ? fs.readFileSync(opt['handoff-file'], 'utf8') : '';
+      console.log(await call('desk_rotate', { seat: need(pos[0], '席位'), handoff: ho, reason: typeof opt.reason === 'string' ? opt.reason : '', cwd: typeof opt.cwd === 'string' ? opt.cwd : '' }, { timeoutMs: 120000 }));
+      break;
+    }
     case 'resume': console.log(await call('desk_resume', { seat: need(pos[0], '席位') })); break;
     case 'test-say': {
       const text = typeof opt.text === 'string' ? opt.text : opt['text-file'] ? fs.readFileSync(opt['text-file'], 'utf8') : '';

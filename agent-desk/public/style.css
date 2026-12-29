@@ -442,7 +442,17 @@ pre.join { background: var(--code); padding: 10px; border-radius: 8px; white-spa
 
 .pick-row { display: inline-flex; align-items: center; gap: 4px; }
 .pick .pick-row input.pick-role { width: 110px; flex: none; font-size: 12px; padding: 1px 8px; border-radius: 12px; }
-.pick .pick-row input.pick-role:disabled { display: none; }
+.pick .pick-row input.pick-role:disabled,
+.pick .pick-row select.pick-model:disabled,
+.pick .pick-row select.pick-effort:disabled:not(.fixed-effort),
+.pick .pick-row select.pick-effort[data-row-unchecked="1"] { display: none; }
+.pick .pick-row { flex-wrap: wrap; }
+.pick .pick-row select.pick-model { max-width: 175px; flex: none; font-size: 12px; padding: 2px 6px; border-radius: 10px; }
+.pick .pick-row select.pick-effort { max-width: 115px; flex: none; font-size: 12px; padding: 2px 6px; border-radius: 10px; }
+select.fixed-effort { opacity: .6; cursor: not-allowed; }
+.model-pair { display: flex; gap: 8px; flex-wrap: wrap; }
+.model-pair > * { flex: 1 1 160px; }
+.badge-foreman { display: inline-block; margin-left: 6px; padding: 1px 6px; border-radius: 10px; font-size: 11px; background: var(--accent); color: var(--accent-ink); }
 
 #todoCount { background: var(--accent); color: var(--accent-ink); }
 #todoCount.over { background: var(--bad); color: #fff; }

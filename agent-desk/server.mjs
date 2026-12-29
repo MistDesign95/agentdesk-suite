@@ -16,9 +16,12 @@ const TOOL_DIR = path.dirname(fileURLToPath(import.meta.url));
 const argv = process.argv.slice(2);
 const arg = (k, d) => { const i = argv.indexOf(k); return i >= 0 ? argv[i + 1] : d; };
 const cfg = JSON.parse(fs.readFileSync(path.join(TOOL_DIR, 'config.json'), 'utf8'));
+if (process.env.AGENT_DESK_DISABLE_CLIENTS === '1') {
+  Object.assign(cfg, { enableCodexWake: false, enableCodexSeats: false, enableAntigravitySeats: false, autoRotateEnabled: false });
+}
 const PORT = Number(arg('--port', process.env.AGENT_DESK_PORT || cfg.port));
 const DATA = path.resolve(TOOL_DIR, arg('--data', process.env.AGENT_DESK_DATA || cfg.dataDir));
-const VERSION = '0.1.0';
+const VERSION = '0.2.0';
 const BOOT = Date.now();
 
 async function alreadyRunning() {
@@ -203,6 +206,10 @@ const fromWebPage = req => {
   return matches(t, webToken) && req.headers['sec-fetch-site'] === 'same-origin';
 };
 const USER_ONLY = [
+  ['POST', /^\/api\/groups\/S\d+\/members\/[a-z0-9_-]+\/rotate$/i],
+  ['POST', /^\/api\/groups\/S\d+\/members\/[a-z0-9_-]+\/provision$/i],
+  ['POST', /^\/api\/foreman$/],
+  ['POST', /^\/api\/foreman\/audit$/],
   ['POST', /^\/api\/files\/F?\d+\/(open|reveal)$/i],
   ['POST', /^\/api\/tools\/[a-z0-9_-]+\/open$/i],
   ['POST', /^\/api\/screen\/clip$/],
@@ -242,10 +249,25 @@ const clients = new Set();
 store.ev.on('event', e => { const s = `data: ${JSON.stringify(e)}\n\n`; for (const c of clients) c.write(s); });
 setInterval(() => { for (const c of clients) c.write(': ping\n\n'); }, 25000).unref();
 
+const THREAD_GUARDED_TOOLS = new Set([
+  'desk_read_task', 'desk_reply', 'desk_deliver', 'desk_handoff', 'desk_note',
+  'desk_attach', 'desk_todo_add', 'desk_client_record', 'desk_test_say', 'desk_rotate',
+]);
+const reqThreadId = req => String(req.headers['x-desk-thread-id'] || '').trim();
+const reqIsSubagent = req => req.headers['x-desk-subagent'] === '1';
+function assertCallerNotSubagent(toolName, isSubagent) {
+  if (isSubagent && (THREAD_GUARDED_TOOLS.has(toolName) || toolName === 'desk_join')) {
+    throw Object.assign(new Error('子代理禁止直接以主席位身份写群或改绑席位，请交由主会话汇报'), { status: 403 });
+  }
+}
+
+// ---------- MCP（Streamable HTTP，只用 JSON 应答） ----------
 async function mcp(req, res) {
   if (req.method !== 'POST') return send(res, 405, { error: 'POST only' }, { Allow: 'POST' });
   let msg; try { msg = await body(req); } catch { return send(res, 400, { jsonrpc: '2.0', id: null, error: { code: -32700, message: 'parse error' } }); }
   const ac = new AbortController(); res.on('close', () => { if (!res.writableEnded) ac.abort(); });
+  const callerThreadId = reqThreadId(req);
+  const callerSubagent = reqIsSubagent(req);
   const one = async m => {
     if (m.id === undefined) return null;
     const r = x => ({ jsonrpc: '2.0', id: m.id, result: x });
@@ -256,8 +278,15 @@ async function mcp(req, res) {
       case 'ping': return r({});
       case 'tools/list': return r({ tools: Object.entries(TOOLS).map(([name, t]) => ({ name, description: t.description, inputSchema: t.inputSchema })) });
       case 'tools/call': {
-        const t = TOOLS[m.params?.name]; if (!t) return e(-32602, '没有这个工具：' + m.params?.name);
-        try { const text = await t.run(m.params.arguments || {}, { signal: ac.signal, toolsText }); return r({ content: [{ type: 'text', text: String(text) }] }); }
+        const name = m.params?.name;
+        const t = Object.hasOwn(TOOLS, name) && TOOLS[name]; if (!t) return e(-32602, '没有这个工具：' + name);
+        try {
+          const args = m.params.arguments || {};
+          assertCallerNotSubagent(name, callerSubagent);
+          if (THREAD_GUARDED_TOOLS.has(name) && callerThreadId && args.seat) store.assertThreadBinding(args.seat, callerThreadId);
+          const text = await t.run(args, { signal: ac.signal, toolsText, callerThreadId });
+          return r({ content: [{ type: 'text', text: String(text) }] });
+        }
         catch (err) { return r({ content: [{ type: 'text', text: '出错：' + err.message }], isError: true }); }
       }
       default: return e(-32601, '不支持的方法：' + m.method);
@@ -325,7 +354,19 @@ async function route(req, res) {
     if (u.searchParams.get('app') === '1') { appClients.add(res); appSeen = true; clearTimeout(appTimer); req.on('close', () => { appClients.delete(res); appCheck(); }); }
     return;
   }
-  if (req.method === 'GET' && p === '/api/state') return ok(res, { agents: store.agents(), groups: store.listGroups().map(hub.groupView), config: { bigFileMB: store.C.bigFileMB, port: PORT, toolDir: TOOL_DIR, dataDir: DATA, filesDir: store.filesDir, teamPresets: store.teamPresets(), experts: hub.expertNames() } });
+  if (req.method === 'GET' && p === '/api/state') return ok(res, { agents: store.agents(), groups: store.listGroups().map(hub.groupView), config: { bigFileMB: store.C.bigFileMB, port: PORT, toolDir: TOOL_DIR, dataDir: DATA, filesDir: store.filesDir, teamPresets: store.teamPresets(), experts: hub.expertNames(), foreman: store.getForemanSeat(),
+    codexSeats: cfg.enableCodexWake === true && cfg.enableCodexSeats === true,
+    antigravitySeats: cfg.enableAntigravitySeats === true } });
+  if (req.method === 'GET' && p === '/api/models') return ok(res, await store.getModelCatalog({ forceRefresh: u.searchParams.get('refresh') === '1' }));
+  if (req.method === 'POST' && p === '/api/foreman') {
+    const b = await body(req);
+    if (typeof b.seat !== 'string') return fail(res, 400, '请指定席位，取消时传空字符串');
+    return ok(res, store.setForemanSeat(b.seat));
+  }
+  if (req.method === 'POST' && p === '/api/foreman/audit') {
+    const b = await body(req);
+    return ok(res, store.requestSeatAudit({ cleanup: b.cleanup === true, reason: b.reason || '' }));
+  }
 
   if (req.method === 'POST' && p === '/api/groups') {
     const input = await body(req);
@@ -346,13 +387,39 @@ async function route(req, res) {
     }
     if (req.method === 'GET') return ok(res, { group: hub.groupView(store.getGroup(gid)) });
   }
-  if ((m = /^\/api\/groups\/(S\d+)\/members$/i.exec(p)) && req.method === 'POST') { const gid = parseS(m[1]); const b = await body(req); store.addMember(gid, b.agent); return ok(res, { joinText: store.joinText(gid, String(b.agent).toLowerCase(), TOOL_DIR), group: store.getGroup(gid) }); }
+  if ((m = /^\/api\/groups\/(S\d+)\/members$/i.exec(p)) && req.method === 'POST') {
+    const gid = parseS(m[1]); const b = await body(req);
+    const r = store.addMember(gid, b.agent, { role: b.role || '', team: b.team || '', model: b.model || '', reasoningEffort: b.reasoningEffort || '' });
+    return ok(res, { added: !!r?.added, joinText: store.joinText(gid, String(b.agent).toLowerCase(), TOOL_DIR), group: store.getGroup(gid) });
+  }
   if ((m = /^\/api\/agents\/([a-z0-9_-]+)\/retire$/i.exec(p)) && req.method === 'POST') { const b = await body(req); return ok(res, { agent: store.retireAgent(m[1], b.retired !== false) }); }
   if ((m = /^\/api\/groups\/(S\d+)\/members\/([a-z0-9_-]+)$/i.exec(p)) && req.method === 'DELETE') { store.removeMember(parseS(m[1]), m[2].toLowerCase()); return ok(res); }
   if ((m = /^\/api\/groups\/(S\d+)\/join-text\/([a-z0-9_-]+)$/i.exec(p))) return ok(res, { text: store.joinText(parseS(m[1]), m[2].toLowerCase(), TOOL_DIR) });
   if ((m = /^\/api\/groups\/(S\d+)\/handoff-text\/([a-z0-9_-]+)$/i.exec(p))) return ok(res, { text: store.handoffText(parseS(m[1]), m[2].toLowerCase(), TOOL_DIR) });
   if (req.method === 'GET' && (m = /^\/api\/groups\/(S\d+)\/overview$/i.exec(p))) return ok(res, { overview: store.overview(parseS(m[1])) });
   if (req.method === 'PATCH' && (m = /^\/api\/groups\/(S\d+)\/members\/([a-z0-9_-]+)$/i.exec(p))) return ok(res, { member: store.setSeatRole(parseS(m[1]), m[2].toLowerCase(), await body(req)), presets: store.ROLE_PRESETS, teamPresets: store.teamPresets() });
+  if (req.method === 'POST' && (m = /^\/api\/groups\/(S\d+)\/members\/([a-z0-9_-]+)\/rotate$/i.exec(p))) {
+    const b = await body(req);
+    return ok(res, { rotate: await store.rotateSeat(parseS(m[1]), m[2].toLowerCase(), { by: 'user', reason: b.reason || '用户网页触发自动接班', handoff: b.handoff || '', cwd: b.cwd || '', model: b.model, reasoningEffort: b.reasoningEffort, force: b.force === true }) });
+  }
+  if (req.method === 'POST' && (m = /^\/api\/groups\/(S\d+)\/members\/([a-z0-9_-]+)\/provision$/i.exec(p))) {
+    const gid = parseS(m[1]), agent = m[2].toLowerCase();
+    const b = await body(req);
+    const mem = store.members(gid).find(x => x.agent === agent);
+    if (!mem) return fail(res, 404, `${fmtS(gid)} 里没有成员 ${agent}`);
+    if (b.mode != null && !['create', 'rotate'].includes(b.mode)) return fail(res, 400, '不支持的建窗模式');
+    const reqMode = b.mode === 'create' ? 'create' : (b.mode === 'rotate' ? 'rotate' : (mem.session ? 'rotate' : 'create'));
+    if (mem.clientKind === 'codex') {
+      if (reqMode === 'create' && mem.session) {
+        return ok(res, { provision: { existing: true, rotated: false, oldArchived: false, uriLaunched: false, seat: mem.seat, session: mem.session, openLink: mem.openLink, reason: '席位已绑定会话，create 模式不替换原绑定；如需换窗请使用接班（rotate）' } });
+      }
+      return ok(res, { provision: await store.rotateSeat(gid, agent, { by: 'user', reason: b.reason || (mem.session ? '用户网页触发自动接班' : '拉人后自动建窗'), handoff: b.handoff || '', cwd: b.cwd || '', model: b.model, reasoningEffort: b.reasoningEffort, force: b.force === true }) });
+    }
+    if (mem.clientKind === 'antigravity') {
+      return ok(res, { provision: store.requestAntigravityProvision(gid, agent, { by: 'user', reason: b.reason || (mem.session ? '用户网页触发自动接班/自愈' : '拉人后自动建窗'), model: b.model, reasoningEffort: b.reasoningEffort, mode: reqMode }) });
+    }
+    return fail(res, 400, `${mem.seat}（${mem.client || '未知客户端'}）暂不支持自动建窗，请复制入群口令`);
+  }
   if ((m = /^\/api\/groups\/(S\d+)\/messages$/i.exec(p))) {
     const gid = parseS(m[1]);
     if (req.method === 'GET') return ok(res, { messages: store.listMessages(gid, { before: Number(u.searchParams.get('before')) || null, limit: Math.min(200, Number(u.searchParams.get('limit')) || 80), quiet: u.searchParams.get('quiet') !== '0' }) });
@@ -566,16 +633,21 @@ async function route(req, res) {
   }
 
   if (req.method === 'POST' && p === '/api/agent/call') {
-    const b = await body(req); const t = TOOLS[b.tool]; if (!t) return fail(res, 404, '没有这个工具：' + b.tool);
+    const b = await body(req); const t = Object.hasOwn(TOOLS, b.tool) && TOOLS[b.tool]; if (!t) return fail(res, 404, '没有这个工具：' + b.tool);
     const ac = new AbortController(); res.on('close', () => { if (!res.writableEnded) ac.abort(); });
-    return ok(res, { text: String(await t.run(b.args || {}, { signal: ac.signal, toolsText })) });
+    const callerThreadId = reqThreadId(req);
+    const callerSubagent = reqIsSubagent(req);
+    const args = b.args || {};
+    assertCallerNotSubagent(b.tool, callerSubagent);
+    if (THREAD_GUARDED_TOOLS.has(b.tool) && callerThreadId && args.seat) store.assertThreadBinding(args.seat, callerThreadId);
+    return ok(res, { text: String(await t.run(args, { signal: ac.signal, toolsText, callerThreadId })) });
   }
   return fail(res, 404, 'not found');
 }
 
 const server = http.createServer(async (req, res) => {
   try { await route(req, res); }
-  catch (e) { if (!res.headersSent) fail(res, 400, e.message); else res.end(); }
+  catch (e) { if (!res.headersSent) fail(res, [400, 403, 404, 409, 429, 503].includes(e.status) ? e.status : 400, e.message); else res.end(); }
 });
 server.requestTimeout = 0;
 

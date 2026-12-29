@@ -29,6 +29,19 @@ node verify.mjs
 
 文中的 `desk` 在根目录写作 `node agent-desk/desk.mjs`。工作台不会替你开通模型服务。
 
+## 让席位继续工作
+
+席位代表群里的职责，背后的会话可以更换。先用手动模式跑完一镜，再按需启用[自唤醒、自建会话、自接班和席位管家](docs/seats.md)。
+
+| 场景 | 工作台的处理方式 |
+| --- | --- |
+| 新单到达 | Codex 可将提醒送进已绑定会话。工作台在实际领单后才标记领取。 |
+| 新成员加入 | 选定模型和思考强度，本次勾选自动建窗。Codex 直接建会话，Antigravity 交给指定的席位管家代建。 |
+| 上下文将满 | 先留交班信息，再切换到新会话。Codex 可另行开启按输入用量换班。 |
+| 有席位失联 | 管家核对待办、唤醒和绑定。先做只读巡检，需要归档旧窗时由用户另选。 |
+
+这些自动操作默认关闭。基础安装不需要任何模型账号。可在根目录运行 `node agent-desk/verify-lifecycle.mjs` 用模拟客户端试验接班和故障处理。
+
 ## 加入独立台账看板和额度面板
 
 只加额度面板时，停止原服务并运行 `node start.mjs --quota` 即可。只有独立台账看板需要下面的 npm 安装和构建步骤。首次安装需要访问 npm。在根目录执行以下命令可同时启动两个附加面板。
@@ -70,7 +83,7 @@ flowchart LR
 
 ## 验证
 
-[GitHub Actions](.github/workflows/verify.yml) 在主分支推送和面向主分支的拉取请求上，用 Windows、Ubuntu 和 Node.js 24 运行三组自测并构建看板。可在根目录分别运行 `node verify.mjs`、`node agent-desk/smoke.mjs` 和 `node project-hub/test/selftest.mjs`。知识轮转自测为 `python -B rotation/test_rotation.py`。另见 [MCP 离线自检](mcp/README.md#离线自检)。
+[GitHub Actions](.github/workflows/verify.yml) 在主分支推送和面向主分支的拉取请求上，用 Windows、Ubuntu 和 Node.js 24 运行四组自测并构建看板。可在根目录分别运行 `node verify.mjs`、`node agent-desk/smoke.mjs`、`node agent-desk/verify-lifecycle.mjs` 和 `node project-hub/test/selftest.mjs`。知识轮转自测为 `python -B rotation/test_rotation.py`。另见 [MCP 离线自检](mcp/README.md#离线自检)。
 
 默认无模型、无客户端唤醒、无账户探针、无会话日志导入。仅在可信的单用户机器上运行，不向外网转发端口。程序运行后会产生私人数据，分享时请使用干净的源码副本。
 

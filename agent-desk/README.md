@@ -17,6 +17,12 @@ node server.mjs
 
 `node desk.mjs help` 查看全部命令。运行 `node smoke.mjs` 在临时目录验证空库、MCP 工具表和派活闭环。测试不需要打开外部客户端。
 
+## 可选的席位管理
+
+先用手动模式确认群和席位。需要托管时按[席位管理指南](../docs/seats.md)逐项开通。Codex 可向已有会话投递、建立新会话和主动换班。Antigravity 支持主会话自接班，以及由指定席位管家代建和巡检。在成员菜单选择「职位/模型」可为不同群分别设置模型与思考强度。
+
+运行 `node verify-lifecycle.mjs` 用临时库和模拟客户端验证接班。旧版只启用了 `enableCodexWake` 的用户仍需单独开启 `enableCodexSeats` 才能在工作台建窗和管理会话。个人启动器和真实会话配置不随仓库分发。
+
 ## 配合项目台账
 
 保持 `agent-desk` 和 `project-hub` 两个目录同级。在「工具 → 项目…」新建台账，在群设置中选择对应文件夹。工作台会直接读取台账的本地模块，使用台账面板无需先开第二个网页服务。要在独立看板查阅，请另外启动 [Project Hub](../project-hub/)。

@@ -14,7 +14,7 @@ const tmpRoot = fs.realpathSync.native(os.tmpdir());
 const tmp = fs.realpathSync.native(fs.mkdtempSync(path.join(tmpRoot, 'desk-suite-')));
 const env = { ...process.env };
 for (const name of Object.keys(env)) {
-  if (/^(AGENT_DESK_|HUB_|VQA_|QUOTA_BOARD_|CODEX_THREAD_ID)/i.test(name)) delete env[name];
+  if (/^(AGENT_DESK_|HUB_|VQA_|QUOTA_BOARD_|CODEX_|ANTIGRAVITY_)/i.test(name)) delete env[name];
 }
 const run = (file, ...args) => execFileSync(process.execPath, [path.join(root, file), ...args],
   { cwd: tmp, env, encoding: 'utf8', timeout: 25000, windowsHide: true, stdio: 'pipe' });
@@ -46,7 +46,7 @@ try {
     HUB_VERSIONS_DIR: path.join(tmp,'versions'), HUB_MAINT_FILE: path.join(tmp,'maint.json'),
     HUB_SKILL_USAGE: path.join(tmp, 'usage.jsonl'), AGENT_DESK_DIR: path.join(root,'agent-desk'),
     AGENT_DESK_DATA: path.join(tmp, 'desk'), AGENT_DESK_QUEUES_DIR: path.join(tmp, 'queues'),
-    AGENT_DESK_HUB_DIR: path.join(root, 'project-hub'), AGENT_DESK_AUTOSHEET: '0'
+    AGENT_DESK_HUB_DIR: path.join(root, 'project-hub'), AGENT_DESK_AUTOSHEET: '0', AGENT_DESK_DISABLE_CLIENTS: '1'
   });
   const hub = (...args) => run('project-hub/hub.mjs', ...args);
   const cli = (...args) => run('agent-desk/desk.mjs', ...args);

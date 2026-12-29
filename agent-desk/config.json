@@ -7,5 +7,10 @@
   "stuckMin": 10,
   "undeliveredSec": 15,
   "autoSheet": false,
-  "enableCodexWake": false
+  "enableCodexWake": false,
+  "enableCodexSeats": false,
+  "enableAntigravitySeats": false,
+  "autoRotateEnabled": false,
+  "autoRotateTokens": 180000,
+  "rotateCooldownMin": 10
 }

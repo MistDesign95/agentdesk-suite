@@ -302,33 +302,112 @@ async function pollQueues() {
   try { S.queues = (await api('/api/queues')).queues || []; renderQueues(); } catch {  }
 }
 setInterval(pollQueues, 3000);
-
-const ROLE_PRESETS = ['中台', '执行', '审核', '维护', '助手'];
+// 席位职位：职位、职责、模型与思考强度（Codex / Antigravity 自动建窗/接班时原生生效）、desk 管得住的权限
+const ROLE_PRESETS = ['中台', '执行', '审核', '维护', '管家', '助手'];
 const teamPresets = () => S.config?.teamPresets || ['AE', 'C4D', 'Spine', 'PS', 'Blender', 'UE', '通用'];
 const rolePresets = () => [...ROLE_PRESETS, ...(S.config?.experts || [])];
-function editRole(g, m) {
+const EFFORT_LABELS = {
+  low: '低 (low)', medium: '中 (medium)', high: '高 (high)', xhigh: '极高 (xhigh)',
+  max: '最大 (max)', ultra: '超高 (ultra)', persistent: '持久 (persistent)',
+  'tiered-high': '分级高', 'tiered-xhigh': '分级极高',
+};
+const seatsEnabled = kind => kind === 'codex' ? S.config?.codexSeats : kind === 'antigravity' && S.config?.antigravitySeats;
+const agentKind = (a) => {
+  if (!a) return 'other';
+  const client = a.client || (a.wake === 'E' ? 'Codex' : '');
+  if (/codex/i.test(client)) return 'codex';
+  if (/antigravity/i.test(client)) return 'antigravity';
+  return 'other';
+};
+async function ensureModelCatalog() {
+  if (S.models) return S.models;
+  try { S.models = await api('/api/models'); } catch { S.models = { codex: { models: [] }, antigravity: { models: [] }, foreman: S.config?.foreman || '' }; }
+  return S.models;
+}
+function fillEffortOptions(effortSel, list, selectedModel, currentEffort = '') {
+  const item = (list || []).find(x => x.id === selectedModel);
+  const defItem = (list || []).find(x => x.isDefault) || (list || [])[0];
+  const efforts = selectedModel
+    ? (item ? (item.supportedReasoningEfforts || []) : null)
+    : (defItem?.supportedReasoningEfforts || ['low', 'medium', 'high', 'xhigh']);
+  effortSel.innerHTML = '';
+  effortSel.classList.remove('fixed-effort');
+  if (selectedModel && item && efforts && !efforts.length) {
+    effortSel.append(new Option('固定档位', ''));
+    effortSel.value = '';
+    effortSel.classList.add('fixed-effort');
+    effortSel.disabled = true;
+    return;
+  }
+  const opts = efforts && efforts.length ? efforts : ['low', 'medium', 'high', 'xhigh'];
+  const defEff = selectedModel ? (item?.defaultReasoningEffort || opts[0]) : (defItem?.defaultReasoningEffort || '默认');
+  effortSel.append(new Option(`默认（${defEff}）`, ''));
+  for (const e of opts) effortSel.append(new Option(EFFORT_LABELS[e] || e, e));
+  if (currentEffort && !opts.includes(currentEffort)) {
+    effortSel.append(new Option(`${EFFORT_LABELS[currentEffort] || currentEffort}（当前）`, currentEffort));
+  }
+  effortSel.value = currentEffort || '';
+  if (effortSel.dataset.rowUnchecked !== '1') effortSel.disabled = false;
+}
+function populateModelSelect(modelSel, effortSel, kind, currentModel = '', currentEffort = '') {
+  const list = kind === 'codex' ? (S.models?.codex?.models || []) : kind === 'antigravity' ? (S.models?.antigravity?.models || []) : [];
+  const defItem = list.find(x => x.isDefault) || list[0];
+  modelSel.innerHTML = '';
+  modelSel.append(new Option(defItem ? `默认（${defItem.displayName || defItem.id}）` : '模型：跟随默认', ''));
+  let found = false;
+  for (const m of list) {
+    if (m.id === currentModel) found = true;
+    modelSel.append(new Option(`${m.displayName || m.id}${m.isDefault ? '（默认）' : ''}`, m.id));
+  }
+  if (currentModel && !found) modelSel.append(new Option(`${currentModel}（当前）`, currentModel));
+  modelSel.value = currentModel || '';
+  fillEffortOptions(effortSel, list, modelSel.value, currentEffort);
+  modelSel.onchange = () => {
+    const item = list.find(x => x.id === modelSel.value);
+    fillEffortOptions(effortSel, list, modelSel.value, item?.defaultReasoningEffort || '');
+  };
+}
+function formatProvisionNote(label, r = {}) {
+  if (r.delegated) return `${label}：${r.deduplicated ? '已有在途代建单' : '已派管家'} ${r.foremanSeat}（${r.task || ''}，模型 ${r.resolvedModel}）`;
+  if (r.existing) return `${label}：已有绑定会话 ${String(r.session || '').slice(0, 8)}，保留未替换`;
+  if (r.superseded) return `${label}：建窗/接班期间已被后续操作取代，请以当前绑定为准`;
+  if (r.unknown) return `${label}：已切绑到 ${String(r.newSession || '').slice(0, 8)}，但入队结果未知（未归档旧窗），请核查原单/新窗`;
+  if (r.rotated && !r.uriLaunched) return `${label}：已切换到 ${String(r.newSession || '').slice(0, 8)} 并入队（未自动拉起桌面 URI，请点「打开它的窗口」）`;
+  return `${label}：已切换到 ${String(r.newSession || '').slice(0, 8)}${r.model ? `（${r.model}${r.reasoningEffort ? '/' + r.reasoningEffort : ''}）` : ''}${r.oldRenamed ? '（旧窗已标 [已接班]）' : ''}`;
+}
+async function editRole(g, m) {
+  await ensureModelCatalog();
   const f = el('form', { class: 'form' });
   const p = m.perms || {};
-  f.innerHTML = `<div class="muted small">${esc(m.seat)} · ${esc(m.label)}。一个会话一个席位；职位按群设置。</div>
-  <label><span>职位（可选预设，也可以自己填；别人可以用 @职位 点名）</span><input type="text" name="role" list="rolePresets" maxlength="16" placeholder="如 s01（默认镜号）、审核"></label>
+  const kind = m.clientKind || agentKind(m);
+  const usePicker = seatsEnabled(kind);
+  f.innerHTML = `<div class="muted small">${esc(m.seat)} · ${esc(m.label)}。一个会话一个席位；职位与模型按群设置。</div>
+  <label><span>职位（可选预设，也可以自己填；别人可以用 @职位 点名）</span><input type="text" name="role" list="rolePresets" maxlength="16" placeholder="如 s01（默认镜号）、审核、管家"></label>
   <datalist id="rolePresets">${rolePresets().map(r => `<option value="${esc(r)}"${ROLE_PRESETS.includes(r) ? '' : ' label="台账专家"'}>`).join('')}</datalist>
   <label><span>软件分组（这个席位主要操作哪个软件；群里人多时成员按分组排）</span><input type="text" name="team" list="teamPresets" maxlength="16" placeholder="如 AE、C4D、Spine"></label>
   <datalist id="teamPresets">${teamPresets().map(r => `<option value="${esc(r)}">`).join('')}</datalist>
   <label><span>职责（管什么、不管什么，agent 领活时会看到）</span><textarea name="duty" rows="3" maxlength="300"></textarea></label>
-  <label><span>期望模型 / 思考档位（desk 只记录并提醒 agent，实际在它的客户端里设）</span><input type="text" name="model" maxlength="80" placeholder="可选，填模型名称和档位"></label>
+  <label><span>模型与思考强度（${usePicker ? '自动建窗 / 自动接班时原生生效' : 'desk 记录并提醒 agent，实际在客户端设置'}）</span>
+    ${usePicker
+      ? `<div class="model-pair"><select aria-label="模型" name="model"></select><select aria-label="思考强度" name="reasoningEffort"></select></div>`
+      : `<div class="model-pair"><input type="text" name="model" maxlength="80" placeholder="如 claude-opus / deepseek"><input type="text" name="reasoningEffort" maxlength="32" placeholder="思考强度（可选）"></div>`}
+  </label>
   <div class="muted small">desk 能管住的权限：</div>
   <label class="check"><input type="checkbox" name="ask"> 能直接提问别人（关掉后点名转提议卡）</label>
   <label class="check"><input type="checkbox" name="all"> 接收你的 @all</label>
   <label class="check"><input type="checkbox" name="hub"> 增量消息里读台账卡片</label>
   <label class="check"><input type="checkbox" name="readonly"> 只读（只能回复派给自己的单，不能点名）</label>
   <div class="row"><button type="button" class="btn" data-x>取消</button><button class="btn primary">保存</button></div>`;
-  f.role.value = m.role || ''; f.team.value = m.team || ''; f.duty.value = m.duty || ''; f.model.value = m.model || '';
+  f.role.value = m.role || ''; f.team.value = m.team || ''; f.duty.value = m.duty || '';
+  if (usePicker) populateModelSelect(f.model, f.reasoningEffort, kind, m.model || '', m.reasoningEffort || '');
+  else { f.model.value = m.model || ''; f.reasoningEffort.value = m.reasoningEffort || ''; }
   f.ask.checked = p.ask !== false; f.all.checked = p.all !== false; f.hub.checked = p.hub !== false; f.readonly.checked = !!p.readonly;
   f.querySelector('[data-x]').onclick = closeModal;
   f.onsubmit = async e => {
     e.preventDefault();
     try {
-      await api(`/api/groups/${g.id}/members/${m.agent}`, { method: 'PATCH', body: JSON.stringify({ role: f.role.value, team: f.team.value, duty: f.duty.value, model: f.model.value,
+      await api(`/api/groups/${g.id}/members/${m.agent}`, { method: 'PATCH', body: JSON.stringify({
+        role: f.role.value, team: f.team.value, duty: f.duty.value, model: f.model.value, reasoningEffort: f.reasoningEffort.value,
         perms: { ask: f.ask.checked, all: f.all.checked, hub: f.hub.checked, readonly: f.readonly.checked } }) });
       closeModal(); toast('已保存'); loadState();
     } catch (err) { toast(err.message); }
@@ -422,9 +501,11 @@ function editRecurring(g, r, preset = null) {
 function memberPopover(anchor, m) {
   const g = curGroup();
   const d = el('div');
-  d.innerHTML = `<strong>${esc(m.label)}</strong> <span class="muted">${m.seat}</span>
+  const modelTxt = m.model ? `${m.model}${m.reasoningEffort ? ` · ${m.reasoningEffort}` : ''}` : (m.reasoningEffort ? `默认 · ${m.reasoningEffort}` : '默认');
+  d.innerHTML = `<strong>${esc(m.label)}</strong> <span class="muted">${m.seat}</span>${m.isForeman ? '<span class="badge-foreman">席位管家</span>' : ''}
   <dl><dt>状态</dt><dd><span class="sdot s-${m.state}" style="display:inline-block"></span> ${esc(m.stateLabel)}${m.working.length ? '（' + m.working.join('、') + '）' : ''}</dd>
   <dt>软件分组</dt><dd>${esc(m.team || '未分组')}</dd>
+  <dt>模型 / 强度</dt><dd>${esc(modelTxt)}</dd>
   <dt>客户端</dt><dd>${esc(m.client || '—')}</dd>
   <dt>工作窗口</dt><dd>${esc(m.title || `desk·${g.id}·${g.name}`)}${m.titleStale ? ` <span class="stale">已过期，应为 desk·${g.id}·${esc(g.name)}</span>` : ''}</dd>
   ${m.handoffTs ? `<dt>接班留言</dt><dd>${fmtTime(m.handoffTs)}：${esc(m.handoff.slice(0, 120))}${m.handoff.length > 120 ? '…' : ''}</dd>` : ''}
@@ -436,7 +517,43 @@ function memberPopover(anchor, m) {
   row.append(el('button', { class: 'btn', onclick: async () => copy(m.title || `desk·${g.id}·${g.name}`, '已复制会话标题，去它的客户端侧栏搜') }, '复制会话标题'));
   row.append(el('button', { class: 'btn', onclick: async () => { const j = await api(`/api/groups/${g.id}/join-text/${m.agent}`); copy(j.text, '已复制入群口令'); } }, '复制入群口令'));
   if (m.joined) row.append(el('button', { class: 'btn', title: '它换了聊天窗口、上下文满了或窗口崩了：把口令粘进它新开的会话，接着用同一个席位', onclick: async () => { try { const j = await api(`/api/groups/${g.id}/handoff-text/${m.agent}`); copy(j.text, '已复制接班口令，粘进它新开的会话'); } catch (e) { toast(e.message); } } }, '会话接班'));
-  row.append(el('button', { class: 'btn', onclick: () => { $('#popover').hidden = true; editRole(g, m); } }, '职位'));
+  if (m.canAutoProvision || m.canRotate) {
+    const isAgy = m.clientKind === 'antigravity';
+    const act = m.session ? (isAgy ? '派管家自动接班 / 自愈' : '自动接班（建新窗口并切绑）') : (isAgy ? '派管家自动建窗' : '自动建窗并入群');
+    row.append(el('button', { class: 'btn', title: isAgy ? '派已指定的常驻 Antigravity 管家席位按本席位模型/思考强度建出顶层独立会话' : '新建 Codex 持久会话并切换绑定。接班时会尝试归档原会话。', onclick: async () => {
+      if (!confirm(`对 ${m.seat} 执行「${act}」？\n当前模型/强度：${modelTxt}${m.session ? "\n请先停下旧窗口的写入，接班可能会归档旧会话。" : ""}`)) return;
+      try {
+        toast(`${m.seat} 正在${act}…`);
+        const j = await api(`/api/groups/${g.id}/members/${m.agent}/provision`, { method: 'POST', body: JSON.stringify({ mode: m.session ? 'rotate' : 'create' }) });
+        toast(formatProvisionNote(m.seat, j.provision || {}));
+        $('#popover').hidden = true;
+      } catch (e) { toast(e.message); }
+    } }, m.session ? (isAgy ? '派管家接班' : '自动接班') : (isAgy ? '派管家建窗' : '自动建窗')));
+  }
+  if (m.clientKind === 'antigravity' && S.config?.antigravitySeats) {
+    row.append(el('button', { class: 'btn', title: '轻量常驻 Antigravity 席位，负责代建新窗、巡检席位、清理残留与记录问题', onclick: async () => {
+      try {
+        await api('/api/foreman', { method: 'POST', body: JSON.stringify({ seat: m.isForeman ? '' : m.seat }) });
+        S.models = null;
+        await loadState();
+        toast(m.isForeman ? `已取消 ${m.seat} 的席位管家角色` : `已将 ${m.seat} 设为全站席位管家`);
+        $('#popover').hidden = true;
+      } catch (e) { toast(e.message); }
+    } }, m.isForeman ? '取消席位管家' : '设为席位管家'));
+    if (m.isForeman) {
+      for (const cleanup of [false, true]) {
+        row.append(el('button', { class: 'btn', onclick: async () => {
+          if (cleanup && !confirm('派管家巡检，并尝试归档无绑定的旧工作台会话？此操作会改变客户端中的归档状态。')) return;
+          try {
+            const j = await post('/api/foreman/audit', { cleanup });
+            toast(`已派管家 ${j.foremanSeat || m.seat} ${cleanup ? '巡检并归档' : '只读巡检'} ${j.task || ''}`);
+            $('#popover').hidden = true;
+          } catch (e) { toast(e.message); }
+        } }, cleanup ? '巡检并归档旧窗' : '只读巡检'));
+      }
+    }
+  }
+  row.append(el('button', { class: 'btn', onclick: () => { $('#popover').hidden = true; editRole(g, m); } }, '职位/模型'));
   row.append(el('button', { class: 'btn danger', onclick: async () => { if (!confirm(`把 ${m.label} 移出 ${g.id}？它未完成的派活会被取消。`)) return; await api(`/api/groups/${g.id}/members/${m.agent}`, { method: 'DELETE' }); $('#popover').hidden = true; } }, '移出群'));
   d.append(row);
   popover(anchor, d);
@@ -457,13 +574,28 @@ function agentPicker(exclude = []) {
   const all = Object.values(S.agents).filter(a => !exclude.includes(a.name));
   const names = all.filter(a => !a.retired), retired = all.filter(a => a.retired);
   const box = el('div');
-
-  box.innerHTML = `<div class="pick">${names.map(a => `<div class="pick-row"><label class="check"><input type="checkbox" value="${esc(a.name)}"> <span class="sdot" style="background:${esc(a.color)}"></span>${esc(a.label)} <span class="muted small">${esc(a.name)}</span></label><input type="text" class="pick-role" data-role="${esc(a.name)}" list="pickRolePresets" placeholder="职位如 s01" maxlength="16" disabled><button type="button" class="pick-del" data-del="${esc(a.name)}" title="从名单移除 ${esc(a.label)}（不删记录、旧消息照常显示，可恢复）">移除</button></div>`).join('') || '<span class="muted small">还没有 agent 登记过</span>'}</div>
+  const autoAvailable = S.config?.codexSeats || S.config?.antigravitySeats;
+  const foremanNow = S.config?.foreman || S.models?.foreman || '';
+  // 仅展开已选成员的配置，留空使用客户端默认值。
+  box.innerHTML = `<div class="pick">${names.map(a => {
+    const kind = agentKind(a);
+    const modelCtrls = seatsEnabled(kind)
+      ? `<select aria-label="模型" class="pick-model" data-model="${esc(a.name)}" data-kind="${kind}" disabled></select><select aria-label="思考强度" class="pick-effort" data-effort="${esc(a.name)}" data-row-unchecked="1" disabled></select>`
+      : '';
+    return `<div class="pick-row"><label class="check"><input type="checkbox" value="${esc(a.name)}"> <span class="sdot" style="background:${esc(a.color)}"></span>${esc(a.label)} <span class="muted small">${esc(a.name)}</span></label><input type="text" class="pick-role" data-role="${esc(a.name)}" list="pickRolePresets" placeholder="职位如 s01" maxlength="16" disabled>${modelCtrls}<button type="button" class="pick-del" data-del="${esc(a.name)}" title="从名单移除 ${esc(a.label)}（不删记录、旧消息照常显示，可恢复）">移除</button></div>`;
+  }).join('') || '<span class="muted small">还没有 agent 登记过</span>'}</div>
   ${retired.length ? `<details class="pick-retired"><summary class="muted small">已移除 ${retired.length} 个 · 点开可恢复</summary><div class="pick-retired-list">${retired.map(a => `<span class="pick-ret"><span class="sdot" style="background:${esc(a.color)}"></span>${esc(a.label)} <span class="muted small">${esc(a.name)}</span><button type="button" class="btn ghost small" data-restore="${esc(a.name)}">恢复</button></span>`).join('')}</div></details>` : ''}
+  ${autoAvailable ? `<label class="check" style="margin-top:8px"><input type="checkbox" data-auto-provision> 仅本次为新成员自动建窗</label>
+  <div class="muted small">${S.config?.codexSeats ? 'Codex 直接创建会话。' : ''}${S.config?.antigravitySeats ? (foremanNow ? `Antigravity 由管家 ${esc(foremanNow)} 代建。` : 'Antigravity 需先指定管家。') : ''}不支持的席位使用入群口令。</div>` : '<div class="muted small">当前使用入群口令。自动建窗默认关闭，启用方式见接入说明。</div>'}
   <label style="display:block;margin-top:8px"><span class="muted small">软件分组（可选）：这次拉进来的人都归到这个分组，比如一批 AE 会话填 AE</span><input type="text" data-team list="pickTeamPresets" maxlength="16" placeholder="如 AE、C4D、Spine"></label>
   <label style="display:block;margin-top:8px"><span class="muted small">还没登记的 agent：填它将来用的名字（小写，逗号分隔），入群口令里会带上登记步骤</span><input type="text" data-new placeholder="比如 writer, reviewer"></label>`;
   box.insertAdjacentHTML('beforeend', `<datalist id="pickRolePresets">${rolePresets().map(r => `<option value="${esc(r)}"${ROLE_PRESETS.includes(r) ? '' : ' label="台账专家"'}>`).join('')}</datalist><datalist id="pickTeamPresets">${teamPresets().map(r => `<option value="${esc(r)}">`).join('')}</datalist>`);
+  for (const ms of box.querySelectorAll('.pick-model')) {
+    const es = box.querySelector(`[data-effort="${CSS.escape(ms.dataset.model)}"]`);
+    populateModelSelect(ms, es, ms.dataset.kind, '', '');
+  }
   box.team = () => box.querySelector('[data-team]').value.trim();
+  box.autoProvision = () => !!box.querySelector('[data-auto-provision]')?.checked;
   box.addEventListener('click', async e => {
     const del = e.target.closest('[data-del]'), res = e.target.closest('[data-restore]');
     const name = del?.dataset.del || res?.dataset.restore; if (!name) return;
@@ -477,18 +609,62 @@ function agentPicker(exclude = []) {
     } catch (err) { toast(/^(not found|HTTP 404)$/.test(String(err.message || err)) ? '这个功能要重启 agent desk 后才能用' : (err.message || String(err))); }
   });
   box.addEventListener('change', e => {
-    const c = e.target.closest('input[type=checkbox]'); if (!c) return;
-    const r = box.querySelector(`[data-role="${CSS.escape(c.value)}"]`);
+    const c = e.target.closest('input[type=checkbox]'); if (!c || c.hasAttribute('data-auto-provision')) return;
+    const key = CSS.escape(c.value);
+    const r = box.querySelector(`[data-role="${key}"]`);
+    const ms = box.querySelector(`[data-model="${key}"]`);
+    const es = box.querySelector(`[data-effort="${key}"]`);
     if (r) { r.disabled = !c.checked; if (c.checked) r.focus(); }
+    if (ms) ms.disabled = !c.checked;
+    if (es) {
+      es.dataset.rowUnchecked = c.checked ? '0' : '1';
+      es.disabled = !c.checked || es.classList.contains('fixed-effort');
+    }
   });
   box.roles = () => Object.fromEntries([...box.querySelectorAll('.pick-role:not(:disabled)')].map(i => [i.dataset.role, i.value.trim()]).filter(([, v]) => v));
-  box.values = () => [...[...box.querySelectorAll('input[type=checkbox]:checked')].map(i => i.value), ...box.querySelector('[data-new]').value.split(/[,，\s]+/).map(s => s.trim().toLowerCase()).filter(Boolean)];
+  box.models = () => Object.fromEntries([...box.querySelectorAll('.pick-model:not(:disabled)')].map(i => [i.dataset.model, i.value.trim()]).filter(([, v]) => v));
+  box.efforts = () => Object.fromEntries([...box.querySelectorAll('.pick-effort:not(:disabled):not(.fixed-effort)')].map(i => [i.dataset.effort, i.value.trim()]).filter(([, v]) => v));
+  box.values = () => [...new Set([...[...box.querySelectorAll('.pick input[type=checkbox]:checked')].map(i => i.value), ...box.querySelector('[data-new]').value.split(/[,，\s]+/).map(s => s.trim().toLowerCase()).filter(Boolean)])];
   return box;
 }
-async function setRoles(g, pick) {
+async function setRoles(g, pick, onlyAgents = null) {
+  const allow = onlyAgents ? new Set(onlyAgents) : null;
+  const roles = pick.roles(), models = pick.models(), efforts = pick.efforts(), team = pick.team();
+  const targets = new Set([...Object.keys(roles), ...Object.keys(models), ...Object.keys(efforts), ...(team ? pick.values() : [])]);
+  for (const agent of targets) {
+    if (allow && !allow.has(agent)) continue;
+    await api(`/api/groups/${g.id}/members/${agent}`, { method: 'PATCH', body: JSON.stringify({
+      ...(roles[agent] ? { role: roles[agent] } : {}),
+      ...(models[agent] ? { model: models[agent] } : {}),
+      ...(efforts[agent] ? { reasoningEffort: efforts[agent] } : {}),
+      ...(team ? { team } : {}),
+    }) });
+  }
+}
+async function provisionAfterAdd(g, names, pick) {
+  const uniq = [...new Set(names)];
+  if (!pick.autoProvision()) return { manual: uniq, notes: [] };
+  const manual = [], notes = [];
+  for (const n of uniq) {
+    if (!S.agents[n]) { manual.push(n); continue; } // 尚未登记的新 agent 先走入群口令里的登记步骤
+    const kind = agentKind(S.agents[n]);
+    if (!seatsEnabled(kind)) { manual.push(n); continue; }
+    try {
+      const j = await api(`/api/groups/${g.id}/members/${n}/provision`, { method: 'POST', body: JSON.stringify({ mode: 'create' }) });
+      notes.push(formatProvisionNote(n, j.provision || {}));
+    } catch (e) {
+      notes.push(`${n} 自动建窗未执行（${e.message}），已转入群口令`);
+      manual.push(n);
+    }
+  }
+  return { manual, notes };
+}
+function validatePickMeta(pick) {
   const roles = pick.roles(), team = pick.team();
-  for (const agent of new Set([...Object.keys(roles), ...(team ? pick.values() : [])]))
-    await api(`/api/groups/${g.id}/members/${agent}`, { method: 'PATCH', body: JSON.stringify({ ...(roles[agent] ? { role: roles[agent] } : {}), ...(team ? { team } : {}) }) });
+  for (const [ag, role] of Object.entries(roles)) {
+    if (/[@\s「」"`]/.test(role)) throw new Error(`${ag} 的职位「${role}」不能含空格、@ 或引号`);
+  }
+  if (team && /[@\s「」"`]/.test(team)) throw new Error(`软件分组「${team}」不能含空格、@ 或引号`);
 }
 async function showJoinTexts(g, names) {
   const d = el('div');
@@ -500,7 +676,8 @@ async function showJoinTexts(g, names) {
   }
   openModal(`${g.id} 入群口令`, d);
 }
-$('#btnNewGroup').onclick = () => {
+$('#btnNewGroup').onclick = async () => {
+  await ensureModelCatalog();
   const f = el('form', { class: 'form' });
   f.innerHTML = `<label><span>群名</span><input type="text" name="name" required placeholder="比如 演示群"></label>
   <label><span>分组（可选）</span><input type="text" name="category" list="cats" placeholder="项目 / 研究 / 杂事"></label>
@@ -514,23 +691,45 @@ $('#btnNewGroup').onclick = () => {
   f.onsubmit = async e => {
     e.preventDefault();
     try {
+      validatePickMeta(pick);
       const members = pick.values();
       const j = await post('/api/groups', { name: f.name.value, category: f.category.value, project: f.project.value, hubFeed: Number(f.hubFeed.value), members });
       await setRoles(j.group, pick);
+      const { manual, notes } = members.length ? await provisionAfterAdd(j.group, members, pick) : { manual: [], notes: [] };
       await loadState(); await selectGroup(j.group.gid);
-      if (members.length) await showJoinTexts(j.group, members); else closeModal();
+      if (notes.length) toast(notes.join('；'));
+      if (manual.length) await showJoinTexts(j.group, manual); else closeModal();
     } catch (err) { toast(err.message); }
   };
   openModal('新建群', f);
   f.name.focus();
 };
-$('#btnAddMember').onclick = () => {
+$('#btnAddMember').onclick = async () => {
+  await ensureModelCatalog();
   const g = curGroup();
   const f = el('form', { class: 'form' });
   const pick = agentPicker(g.members.map(m => m.agent));
   f.append(pick); f.append(el('div', { class: 'row' }, '<button type="button" class="btn" data-x>取消</button><button class="btn primary">拉进群</button>'));
   f.querySelector('[data-x]').onclick = closeModal;
-  f.onsubmit = async e => { e.preventDefault(); const names = pick.values(); if (!names.length) return toast('先选一个'); try { for (const n of names) await post(`/api/groups/${g.id}/members`, { agent: n }); await setRoles(g, pick); await loadState(); await showJoinTexts(g, names); } catch (err) { toast(err.message); } };
+  f.onsubmit = async e => {
+    e.preventDefault();
+    const names = pick.values();
+    if (!names.length) return toast('先选一个');
+    try {
+      validatePickMeta(pick);
+      const existingSet = new Set(g.members.map(m => m.agent));
+      const newlyAdded = [];
+      for (const n of names) {
+        const r = await post(`/api/groups/${g.id}/members`, { agent: n });
+        if (r.added === true || (r.added === undefined && !existingSet.has(n))) newlyAdded.push(n);
+      }
+      await setRoles(g, pick, newlyAdded);
+      const { manual, notes } = newlyAdded.length ? await provisionAfterAdd(g, newlyAdded, pick) : { manual: [], notes: ['所选成员均已在群内，未重复建窗'] };
+      await loadState();
+      if (notes.length) toast(notes.join('；'));
+      if (manual.length) await showJoinTexts(g, manual); else closeModal();
+    } catch (err) { toast(err.message); }
+  };
   openModal(`拉人进 ${g.id}`, f);
 };
 $('#btnGroupSettings').onclick = () => {

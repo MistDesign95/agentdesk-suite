@@ -2,6 +2,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { pitLines, projectPits } from './pits.mjs';
+import {
+  UUID_RE, CODEX_MODEL_PRESETS, createCodexThreadOnly, queueCodexMessage, launchCodexWakeUri,
+  renameCodexThread, archiveCodexThread, readLatestTurnInputTokens, listCodexModels,
+} from '../adapters/codex-seat.mjs';
+import {
+  ANTIGRAVITY_MODEL_CATALOG, resolveAntigravityModel,
+} from '../adapters/antigravity-seat.mjs';
 import crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { pipeline } from 'node:stream/promises';
@@ -41,6 +48,12 @@ export async function openStore({ dataDir, config }) {
   const C = { bigFileMB: 500, staleMin: 20, stuckMin: 10, undeliveredSec: 15, readSinceKB: 12, refKB: 1.5,
     autoBurstMax: 10, autoBurstWinMin: 10, autoFanoutMax: 6, ...config };
 
+  // 已授权唤醒现有会话并不代表同意建窗、读用量、改名或归档。
+  const codexSeats = C.enableCodexWake === true && C.enableCodexSeats === true;
+  const antigravitySeats = C.enableAntigravitySeats === true;
+  function requireAntigravitySeats() {
+    if (!antigravitySeats) throw Object.assign(new Error('席位管家未启用，请先在配置中启用 enableAntigravitySeats'), { status: 403 });
+  }
   const defaultFilesDir = path.join(dataDir, 'files');
   const filesDir = path.resolve(config.toolDir || dataDir, process.env.AGENT_DESK_FILES || C.filesDir || defaultFilesDir);
   fs.mkdirSync(filesDir, { recursive: true });
@@ -73,6 +86,7 @@ export async function openStore({ dataDir, config }) {
   addCol('tasks', 'auto', 'INTEGER DEFAULT 0');
   addCol('tasks', 'ask_task', 'INTEGER');
   addCol('tasks', 'dedup', 'TEXT');
+  addCol('tasks', 'claimed_at', 'INTEGER DEFAULT NULL'); // 首次被 readTask 领取的时间（迟到回执不以交单时间覆写领单时间）
   addCol('groups', 'auto_cap', 'INTEGER DEFAULT 0');
   addCol('groups', 'hub_feed', 'INTEGER DEFAULT 1');
   addCol('messages', 'hub_card', 'TEXT');
@@ -99,6 +113,7 @@ export async function openStore({ dataDir, config }) {
   addCol('members', 'role', "TEXT DEFAULT ''");
   addCol('members', 'duty', "TEXT DEFAULT ''");
   addCol('members', 'model', "TEXT DEFAULT ''");
+  addCol('members', 'reasoning_effort', "TEXT DEFAULT ''"); // 思考强度（Codex: low/medium/high/xhigh/max/ultra/persistent；Antigravity: low/medium/high/xhigh）
   addCol('members', 'perms', "TEXT DEFAULT '{}'");
   addCol('members', 'team', "TEXT DEFAULT ''");
 
@@ -110,6 +125,14 @@ export async function openStore({ dataDir, config }) {
   addCol('tasks', 'disc', 'INTEGER DEFAULT 0');
   addCol('members', 'epoch', 'INTEGER DEFAULT 0');
   addCol('members', 'session', "TEXT DEFAULT ''");
+  addCol('members', 'open_link', "TEXT DEFAULT ''");    // 席位级直达链接（如 codex://threads/<UUID>），不污染全局 agents/*.json
+  addCol('members', 'last_rotate_ts', 'INTEGER DEFAULT 0'); // 最近一次自动/手动建窗接班时间（冷却期熔断用）
+  addCol('members', 'last_rotate_fail_ts', 'INTEGER DEFAULT 0'); // 最近一次自动换班明确失败时间（退避防循环造孤儿会话）
+  addCol('members', 'member_ver', 'INTEGER DEFAULT 0'); // 席位实例单调版本号（区分移出后再加同名成员）
+  // 旧库允许重复绑定。保留原记录，禁止向冲突会话自动投递，改绑后下次启动再建唯一索引。
+  const hasLegacyClashes = !!db.prepare("SELECT 1 FROM members WHERE COALESCE(session,'')<>'' GROUP BY lower(session) HAVING COUNT(*)>1 LIMIT 1").get();
+  if (!hasLegacyClashes) db.exec("CREATE UNIQUE INDEX IF NOT EXISTS members_session_unique ON members(lower(session)) WHERE COALESCE(session,'')<>''");
+  const sharedSession = session => !!session && hasLegacyClashes && db.prepare('SELECT 1 FROM members WHERE lower(session)=lower(?) LIMIT 1 OFFSET 1').get(session) != null;
 
   db.exec(`CREATE TABLE IF NOT EXISTS wakes(id INTEGER PRIMARY KEY, gid INTEGER, agent TEXT, task INTEGER, cmd TEXT, status TEXT,
     started INTEGER, sent INTEGER, ended INTEGER, code INTEGER, reason TEXT, log TEXT, tries INTEGER DEFAULT 1);
@@ -121,6 +144,12 @@ export async function openStore({ dataDir, config }) {
   addCol('members', 'handoff_ts', 'INTEGER');
   if (addCol('members', 'title_stale', 'INTEGER DEFAULT 0'))
     db.exec(`UPDATE members SET title_stale=1 WHERE joined IS NOT NULL AND COALESCE(title,'')<>'' AND title <> 'desk·S' || printf('%02d', gid) || '·' || (SELECT name FROM groups WHERE groups.id=members.gid)`);
+  db.exec(`CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT DEFAULT '');
+    CREATE TABLE IF NOT EXISTS provisions(id INTEGER PRIMARY KEY, gid INTEGER NOT NULL, agent TEXT NOT NULL,
+      member_ver INTEGER DEFAULT 0, expected_session TEXT DEFAULT '', expected_epoch INTEGER DEFAULT 0,
+      mode TEXT NOT NULL, foreman_seat TEXT NOT NULL, task INTEGER, msg INTEGER, status TEXT DEFAULT 'open',
+      resolved_model TEXT DEFAULT '', title TEXT DEFAULT '', created INTEGER, updated INTEGER);
+    CREATE INDEX IF NOT EXISTS provisions_seat ON provisions(gid, agent, status)`);
   db.exec('CREATE UNIQUE INDEX IF NOT EXISTS tasks_dedup ON tasks(dedup) WHERE dedup IS NOT NULL');
   const q = sql => db.prepare(sql);
   const ev = new EventEmitter(); ev.setMaxListeners(200);
@@ -154,6 +183,7 @@ export async function openStore({ dataDir, config }) {
     delete rec.retired; delete rec.retiredAt;
     if (!['resident', 'managed', 'api'].includes(rec.mode)) throw new Error('mode 只能是 resident / managed / api');
     if (!['A', 'B', 'C', 'D', 'E'].includes(rec.wake)) throw new Error('wake 只能是 A / B / C / D / E');
+    if (a.wakeCmd) throw new Error('当前版本只支持固定的本地唤醒入口');
     if (rec.wake === 'E' && C.enableCodexWake !== true) throw new Error('方式 E 需在配置中明确启用，默认可用 A–D');
     if (rec.wake === 'E') rec.wakeCmd = 'codex-wake {seat} {task} {session}';
     if (/token\.txt|Bearer\s|api[_-]?key|password|secret/i.test(rec.wakeCmd)) throw new Error('唤起命令里不要放密钥或令牌');
@@ -205,18 +235,119 @@ export async function openStore({ dataDir, config }) {
     if (state === 'working' && w && w.count > 0) { state = 'waiting'; }
     return { state, stateLabel: label, queued, working: working.map(x => fmtT(x.id)), lastSeen: seen || null };
   }
+  const isCodexSeat = (m, ag) => /codex/i.test(m?.client || ag?.client || (ag?.wake === 'E' ? 'Codex' : ''));
+  const isAntigravitySeat = (m, ag) => /antigravity/i.test(m?.client || ag?.client || '');
+  const seatClientKind = (m, ag) => isCodexSeat(m, ag) ? 'codex' : (isAntigravitySeat(m, ag) ? 'antigravity' : 'other');
+  const getMeta = k => q('SELECT v FROM meta WHERE k=?').get(k)?.v || '';
+  const setMeta = (k, v) => q('INSERT INTO meta(k, v) VALUES(?, ?) ON CONFLICT(k) DO UPDATE SET v=excluded.v').run(k, String(v ?? ''));
+  function getForemanSeat() {
+    if (!antigravitySeats) return '';
+    const s = getMeta('foreman_seat').trim();
+    if (!s) return '';
+    try {
+      const { gid, agent, mem } = parseSeat(s);
+      const g = q('SELECT archived FROM groups WHERE id=?').get(gid);
+      if (!g || g.archived || !mem?.joined || !isAntigravitySeat(mem, agents()[agent])) return '';
+      return `${fmtS(gid)}/${agent}`;
+    } catch { return ''; }
+  }
+  function cancelProvisions({ gid = null, agent = null, foremanSeat = null, status = 'cancelled' } = {}) {
+    const cond = ["status='open'"];
+    const params = [];
+    if (gid != null) { cond.push('gid=?'); params.push(gid); }
+    if (agent != null) { cond.push('agent=?'); params.push(agent); }
+    if (foremanSeat != null) { cond.push('lower(foreman_seat)=lower(?)'); params.push(foremanSeat); }
+    const rows = q(`SELECT * FROM provisions WHERE ${cond.join(' AND ')}`).all(...params);
+    if (!rows.length) return 0;
+    const t = now();
+    for (const p of rows) {
+      q('UPDATE provisions SET status=?, updated=? WHERE id=?').run(status, t, p.id);
+      if (p.task) {
+        const tk = q('SELECT status FROM tasks WHERE id=?').get(p.task);
+        if (tk && ['queued', 'delivered', 'working'].includes(tk.status)) {
+          q("UPDATE tasks SET status='cancelled', updated=? WHERE id=?").run(t, p.task);
+          cancelWakes(p.task);
+        }
+      }
+    }
+    emit('task', {});
+    return rows.length;
+  }
+  function clearForemanAutoFields() {
+    const raw = getMeta('foreman_auto');
+    if (!raw) return;
+    setMeta('foreman_auto', '');
+    try {
+      const rec = JSON.parse(raw);
+      if (!rec?.seat) return;
+      const { gid, agent, mem } = parseSeat(rec.seat);
+      const patch = {};
+      if (rec.roleFilled && mem.role === '管家') patch.role = '';
+      if (rec.dutyFilled && mem.duty === FOREMAN_DUTY) patch.duty = '';
+      if (Object.keys(patch).length) setSeatRole(gid, agent, patch);
+    } catch { /* 旧管家可能已移出 */ }
+  }
+  const seatOpenLink = (m, ag) => {
+    if (m?.open_link) return m.open_link;
+    const sess = String(m?.session || '').trim();
+    if (sess && UUID_RE.test(sess) && isCodexSeat(m, ag)) return `codex://threads/${sess.toLowerCase()}`;
+    return ag?.openLink || null;
+  };
   function members(gid) {
     const A = agents();
-    return q('SELECT * FROM members WHERE gid=? ORDER BY added').all(gid).map(m => ({
-      agent: m.agent, seat: fmtS(gid) + '/' + m.agent, label: A[m.agent]?.label || m.agent, color: A[m.agent]?.color || '#7a7a7a',
-      registered: !!A[m.agent], client: m.client || A[m.agent]?.client || '', title: m.title, openHint: A[m.agent]?.openHint || '', openLink: A[m.agent]?.openLink || null,
-      wake: A[m.agent]?.wake || null, quotaProvider: A[m.agent]?.quotaProvider || null, joined: m.joined, ...seatStatus(m),
-      titleStale: !!m.title_stale, epoch: m.epoch || 0, handoff: m.handoff || '', handoffTs: m.handoff_ts || null,
-      role: m.role || '', duty: m.duty || '', model: m.model || '', perms: permsOf(m), team: m.team || '',
-    }));
+    const fm = getForemanSeat();
+    return q('SELECT * FROM members WHERE gid=? ORDER BY added').all(gid).map(m => {
+      const ag = A[m.agent];
+      const seat = fmtS(gid) + '/' + m.agent;
+      const kind = seatClientKind(m, ag);
+      return {
+        agent: m.agent, seat, label: ag?.label || m.agent, color: ag?.color || '#7a7a7a',
+        registered: !!ag, client: m.client || ag?.client || '', clientKind: kind, title: m.title, openHint: ag?.openHint || '', openLink: seatOpenLink(m, ag),
+        wake: ag?.wake || null, quotaProvider: ag?.quotaProvider || null, joined: m.joined, ...seatStatus(m),
+        titleStale: !!m.title_stale, epoch: m.epoch || 0, session: m.session || '',
+        canRotate: codexSeats && kind === 'codex',
+        canAutoProvision: (codexSeats && kind === 'codex') || (antigravitySeats && kind === 'antigravity'), isForeman: fm === seat,
+        lastRotateTs: m.last_rotate_ts || 0, lastRotateFailTs: m.last_rotate_fail_ts || 0, handoff: m.handoff || '', handoffTs: m.handoff_ts || null,
+        role: m.role || '', duty: m.duty || '', model: m.model || '', reasoningEffort: m.reasoning_effort || '', perms: permsOf(m), team: m.team || '',
+      };
+    });
   }
-
-  const ROLE_PRESETS = ['中台', '执行', '审核', '维护', '助手'];
+  const codexSyncOn = () => codexSeats && process.env.AGENT_DESK_CODEX_LIFECYCLE !== '0';
+  let memberSeq = q('SELECT COALESCE(MAX(member_ver),0) n FROM members').get().n;
+  const archivingSessions = new Set(); // 正在执行 thread/archive 的旧会话 UUID（小写），防归档期间被并发重绑
+  const lastSyncedDesktopTitle = new Map(); // lower(session) -> 最近一次向桌面端同步的标题，防 A→B→A 回退漏同步
+  const titleSyncChains = new Map(); // 按席位串行化桌面标题同步，避免连续改名乱序覆盖或误清 title_stale
+  function syncCodexTitleAsync(gid, agent) {
+    if (!codexSyncOn()) return;
+    const sk = seatKey(gid, agent);
+    const prev = titleSyncChains.get(sk) || Promise.resolve();
+    const next = prev.catch(() => {}).then(async () => {
+      for (let step = 0; step < 6; step++) {
+        const m = q('SELECT * FROM members WHERE gid=? AND agent=?').get(gid, agent);
+        if (!m || q('SELECT archived FROM groups WHERE id=?').get(gid)?.archived) return;
+        const ag = agents()[agent];
+        const sess = String(m.session || '').trim();
+        if (!sess || !UUID_RE.test(sess) || !isCodexSeat(m, ag) || sharedSession(sess)) return;
+        const lowSess = sess.toLowerCase();
+        const want = wantTitle(gid, agent);
+        const deskKnows = lastSyncedDesktopTitle.get(lowSess);
+        if (m.title === want && !m.title_stale && (deskKnows === undefined || deskKnows === want)) return;
+        lastSyncedDesktopTitle.set(lowSess, want);
+        await renameCodexThread(sess, want);
+        // 仅当席位仍绑定该会话且目标标题仍等于刚才同步的值时，才清 title_stale=0；否则循环补同步最新目标
+        if (wantTitle(gid, agent) === want) {
+          q('UPDATE members SET title=?, title_stale=0 WHERE gid=? AND agent=? AND lower(session)=lower(?)').run(want, gid, agent, sess);
+          emit('groups', {});
+          return;
+        }
+      }
+    }).catch(() => { /* 桌面改名失败不影响群/职位更新 */ })
+      .finally(() => { if (titleSyncChains.get(sk) === next) titleSyncChains.delete(sk); });
+    titleSyncChains.set(sk, next);
+  }
+  // ---------- 席位职位 ----------
+  const ROLE_PRESETS = ['中台', '执行', '审核', '维护', '管家', '助手'];
+  const FOREMAN_DUTY = '按用户指定为 Antigravity 席位建窗或接班，巡检各群的守候、唤醒和待办状态，汇报未领单、投递结果不明及频繁接班等问题。仅在用户明确要求清理时，核实并归档已无绑定的旧窗，保留历史记录。';
 
   const TEAM_BASE = ['AE', 'C4D', 'Spine', 'PS', 'Blender', 'UE', '通用'];
   function teamPresets() {
@@ -235,8 +366,9 @@ export async function openStore({ dataDir, config }) {
   function roleLine(m) {
     const p = permsOf(m);
     const custom = Object.keys(PERM_DEFAULT).some(k => p[k] !== PERM_DEFAULT[k]);
-    if (!m?.role && !m?.duty && !m?.model && !m?.team && !custom) return '';
-    return [`你在本群的职位：${m.role || '（未设）'}`, m.team ? `软件分组：${m.team}` : null, m.duty ? `职责：${m.duty}` : null, m.model ? `期望模型：${m.model}（desk 只记录，请在你的客户端里确认；切不了就在群里说一声）` : null,
+    if (!m?.role && !m?.duty && !m?.model && !m?.reasoning_effort && !m?.team && !custom) return ''; // 什么都没设就不占一行
+    const modelDesc = m.model ? `${m.model}${m.reasoning_effort ? `（思考强度：${m.reasoning_effort}）` : ''}` : (m.reasoning_effort ? `默认模型（思考强度：${m.reasoning_effort}）` : '');
+    return [`你在本群的职位：${m.role || '（未设）'}`, m.team ? `软件分组：${m.team}` : null, m.duty ? `职责：${m.duty}` : null, modelDesc ? `期望模型：${modelDesc}（建窗时请求此配置，实际以客户端为准）` : null,
       `权限：${PERM_LABEL(p)}`].filter(Boolean).join('｜') + expertNote(m);
   }
 
@@ -270,14 +402,16 @@ export async function openStore({ dataDir, config }) {
     if (role && /[@\s「」"`]/.test(role)) throw new Error('职位名不能含空格、@ 或引号');
     const duty = patch.duty !== undefined ? clean(patch.duty, 300) : m.duty || '';
     const model = patch.model !== undefined ? clean(patch.model, 80) : m.model || '';
+    const reasoningEffort = patch.reasoningEffort !== undefined ? clean(patch.reasoningEffort, 32).toLowerCase() : (m.reasoning_effort || '');
     const team = patch.team !== undefined ? clean(patch.team, 16) : m.team || '';
     if (team && /[@\s「」"`]/.test(team)) throw new Error('软件分组名不能含空格、@ 或引号');
     const perms = { ...permsOf(m) };
     for (const k of Object.keys(PERM_DEFAULT)) if (patch.perms?.[k] !== undefined) perms[k] = !!patch.perms[k];
-    q('UPDATE members SET role=?, duty=?, model=?, perms=?, team=? WHERE gid=? AND agent=?').run(role, duty, model, JSON.stringify(perms), team, gid, agent);
-    const changed = [role !== (m.role || '') ? `职位「${role || '无'}」` : null, team !== (m.team || '') ? `软件分组「${team || '无'}」` : null, duty !== (m.duty || '') ? '职责' : null, model !== (m.model || '') ? `期望模型「${model || '无'}」` : null,
+    q('UPDATE members SET role=?, duty=?, model=?, reasoning_effort=?, perms=?, team=? WHERE gid=? AND agent=?').run(role, duty, model, reasoningEffort, JSON.stringify(perms), team, gid, agent);
+    const changed = [role !== (m.role || '') ? `职位「${role || '无'}」` : null, team !== (m.team || '') ? `软件分组「${team || '无'}」` : null, duty !== (m.duty || '') ? '职责' : null,
+      (model !== (m.model || '') || reasoningEffort !== (m.reasoning_effort || '')) ? `模型「${model || '默认'}${reasoningEffort ? ' / ' + reasoningEffort : ''}」` : null,
       JSON.stringify(perms) !== JSON.stringify(permsOf(m)) ? `权限：${PERM_LABEL(perms)}` : null].filter(Boolean);
-    if (role !== (m.role || '') && m.joined) { markTitles(gid); changed.push(`会话标题请改成 ${wantTitle(gid, agent)}（改完重跑 join --title）`); }
+    if (role !== (m.role || '') && m.joined) { markTitles(gid); syncCodexTitleAsync(gid, agent); changed.push(`会话标题请改成 ${wantTitle(gid, agent)}（改完重跑 join --title）`); }
     if (changed.length) sysMsg(gid, `${agent} 的${changed.join('、')} 已更新`);
     emit('groups', {});
     return members(gid).find(x => x.agent === agent);
@@ -319,28 +453,54 @@ export async function openStore({ dataDir, config }) {
     q('UPDATE groups SET name=?, category=?, project=?, notice=?, pinned=?, archived=?, auto_cap=?, hub_feed=?, updated=? WHERE id=?').run(f.name, f.category, f.project.trim(), f.notice, f.pinned, f.archived, cap, feed, now(), gid);
     if (patch.notice !== undefined && patch.notice !== g.notice) sysMsg(gid, '群公告已更新');
     if (feed !== hubFeedMode(g.hub_feed)) sysMsg(gid, `台账通知改成「${HUB_FEED_LABEL[feed]}」${feed === 2 ? '：普通版本动态只进台账面板；甲方反馈、定稿、废弃、版本状态倒退照旧进群' : ''}`);
-    if (f.archived !== g.archived) sysMsg(gid, f.archived ? '群已归档（可在群列表「已归档」里撤销）' : '群已取消归档');
+    if (f.archived !== g.archived) {
+      if (f.archived) {
+        cancelProvisions({ gid, status: 'cancelled' });
+        for (const rm of q('SELECT agent FROM members WHERE gid=?').all(gid)) {
+          cancelProvisions({ foremanSeat: `${fmtS(gid)}/${rm.agent}`, status: 'cancelled' });
+        }
+      }
+      sysMsg(gid, f.archived ? '群已归档（可在群列表「已归档」里撤销）' : '群已取消归档');
+    }
     if (f.name !== g.name) {
       markTitles(gid);
+      for (const rm of q("SELECT agent FROM members WHERE gid=? AND COALESCE(session,'')<>''").all(gid)) syncCodexTitleAsync(gid, rm.agent);
       sysMsg(gid, `群名改成「${f.name}」。各席位的会话标题已过期：请改成 desk·${fmtS(gid)}·${f.name}（有职位的再加 ·职位）并重跑 join`);
     }
     if (cap !== (g.auto_cap || 0)) sysMsg(gid, cap ? `互相协作已开：每张用户派活上 agent 之间最多 ${cap} 轮问答，不用你批` : '互相协作已关：agent 的 @ 回到提议卡');
     emit('groups', {});
     return getGroup(gid);
   }
-  function addMember(gid, agent, { silent = false } = {}) {
+  function addMember(gid, agent, { silent = false, role = '', team = '', model = '', reasoningEffort = '' } = {}) {
     agent = String(agent || '').toLowerCase();
     if (!NAME_RE.test(agent)) throw new Error(`成员名「${agent}」不合法`);
     if (!q('SELECT id FROM groups WHERE id=?').get(gid)) throw new Error('没有这个群');
-    const added = q('INSERT OR IGNORE INTO members(gid, agent, added) VALUES(?,?,?)').run(gid, agent, now()).changes;
-    if (!silent && added) { sysMsg(gid, `${agent} 被拉进群`); emit('groups', {}); }
-
+    const added = q('INSERT OR IGNORE INTO members(gid, agent, added, member_ver) VALUES(?,?,?,?)').run(gid, agent, now(), ++memberSeq).changes;
+    if (role || team || model || reasoningEffort) {
+      setSeatRole(gid, agent, {
+        ...(role ? { role } : {}),
+        ...(team ? { team } : {}),
+        ...(model ? { model } : {}),
+        ...(reasoningEffort ? { reasoningEffort } : {}),
+      });
+    }
+    if (!silent && added) { sysMsg(gid, `${agent} 被拉进群`); emit('groups', {}); } // 已在群里就不再提示
+    return { added: added === 1 };
   }
   function removeMember(gid, agent) {
     const open = q(`SELECT id FROM tasks WHERE gid=? AND agent=? AND status IN ('queued','delivered','working')`).all(gid, agent);
+    const targetCanonical = `${fmtS(gid)}/${agent}`.toLowerCase();
+    if (getMeta('foreman_seat').trim().toLowerCase() === targetCanonical) {
+      cancelProvisions({ foremanSeat: targetCanonical, status: 'cancelled' });
+      setMeta('foreman_seat', '');
+      setMeta('foreman_auto', '');
+    }
+    cancelProvisions({ gid, agent, status: 'cancelled' });
     q('DELETE FROM members WHERE gid=? AND agent=?').run(gid, agent);
     q(`UPDATE tasks SET status='cancelled', updated=? WHERE gid=? AND agent=? AND status IN ('queued','delivered','working')`).run(now(), gid, agent);
     for (const t of open) cancelWakes(t.id);
+    const w = waiting.get(seatKey(gid, agent));
+    if (w) { for (const k of [...w.kickers]) k(); }
     sysMsg(gid, `${agent} 已移出群，未完成的派活已取消`);
     emit('groups', {});
   }
@@ -481,7 +641,7 @@ export async function openStore({ dataDir, config }) {
       for (const t of open) {
         q("UPDATE tasks SET status='cancelled', updated=? WHERE id=?").run(now(), t.id);
         q("UPDATE wakes SET status='cancelled' WHERE task=? AND status IN ('running','sent','unknown','unclaimed','failed')").run(t.id);
-        q("UPDATE inbox SET done=1, outcome='recalled' WHERE done=0 AND task=? AND kind IN ('wake_fail','wake_unclaimed','watch_lost')").run(t.id);
+        q("UPDATE inbox SET done=1, outcome='recalled' WHERE done=0 AND task=? AND kind IN ('wake_fail','wake_unclaimed','watch_lost','rotate_unknown')").run(t.id);
       }
       q("UPDATE inbox SET done=1, outcome='recalled' WHERE done=0 AND msg=?").run(m.id);
     });
@@ -697,27 +857,28 @@ let hubLookup = null;
         clearAnswered(a.gid, m.id, m.text, parseMentions(m.text, a.gid, m.sender).names, parseRefs(m.text).refs);
       }
   }
-  function postMessage({ gid, sender, text, replyTo = null, task = null, progress = false, kind = 'chat', noRoute = false, discuss = null, card = null }) {
+  function postMessage({ gid, sender, text, replyTo = null, task = null, progress = false, kind = 'chat', noRoute = false, discuss = null, card = null }, foremanTarget = '') {
     text = String(text ?? '').trim(); if (!text) throw new Error('消息不能为空');
     if (!q('SELECT id FROM groups WHERE id=?').get(gid)) throw new Error('没有这个群');
     const cardJson = card ? JSON.stringify(card) : '';
     const pending = [];
     const out = tx(() => {
-      const { refs, files } = parseRefs(text);
+      // 管家单只派给选定的席位。群名、路径、原因中的 @、卡号或附件标记都视为字面内容。
+      const { refs, files } = foremanTarget ? { refs: [], files: [] } : parseRefs(text);
       const r = q('INSERT INTO messages(gid, sender, text, kind, refs, files, reply_to, task, ts, card) VALUES(?,?,?,?,?,?,?,?,?,?)')
         .run(gid, sender, text, kind, JSON.stringify(refs), JSON.stringify(files), replyTo, task, now(), cardJson);
       const id = Number(r.lastInsertRowid);
       if (kind === 'chat' && userLike(sender) && CLIENT_HEAD.test(text)) q("UPDATE messages SET client_tag='甲方' WHERE id=?").run(id);
       q('UPDATE groups SET updated=? WHERE id=?').run(now(), gid);
       for (const f of files) q('UPDATE files SET msg=COALESCE(msg, ?), gid=COALESCE(gid, ?) WHERE id=?').run(id, gid, f);
-      const { names, outside } = noRoute ? { names: [], outside: [] } : parseMentions(text, gid, sender);
+      const { names, outside } = foremanTarget ? { names: [foremanTarget], outside: [] } : noRoute ? { names: [], outside: [] } : parseMentions(text, gid, sender);
       let created = [], route = null;
-      if (userLike(sender) && kind === 'chat' && clearAnswered(gid, id, text, names, refs)) pending.push(() => emit('inbox', {}));
+      if (!foremanTarget && userLike(sender) && kind === 'chat' && clearAnswered(gid, id, text, names, refs)) pending.push(() => emit('inbox', {}));
       if (userLike(sender)) {
 
         const dOpt = discuss || (DISC_TAG.test(stripQuoted(text)) ? {} : null);
         const did = dOpt && names.length >= 2 && kind === 'chat' ? openDiscussion(gid, id, names, dOpt.closer || closerFromText(text)) : 0;
-        for (const a of names) created.push(createTask(gid, a, id, sender, text.includes('读全部'), { disc: did }, pending));
+        for (const a of names) created.push(createTask(gid, a, id, sender, !foremanTarget && text.includes('读全部'), { disc: did }, pending));
       } else {
         const t = task ? q('SELECT * FROM tasks WHERE id=?').get(task) : null;
         route = routeAgent({ gid, sender, msgId: id, text, t, names: names.filter(a => a !== sender), progress, pending });
@@ -1056,9 +1217,10 @@ let hubLookup = null;
     const id = Number(r.lastInsertRowid);
     const wake = () => {
       emit('task', { gid });
-      const w = waiting.get(seatKey(gid, agent));
-      if (w && w.waiters.size) { const fn = w.waiters.values().next().value; w.waiters.delete(fn); fn(); }
-      else setImmediate(() => { try { maybeWake(gid, agent, id); } catch (e) { console.error('[wake]', e.message); } });
+      const sk = seatKey(gid, agent);
+      const w = waiting.get(sk);
+      if (!rotatingSeats.has(sk) && w && w.waiters.size) { const fn = w.waiters.values().next().value; w.waiters.delete(fn); fn(); }
+      else setImmediate(() => { try { maybeWake(gid, agent, id); } catch (e) { console.error('[wake]', e.message); } }); // 没人守候或正在接班：按登记的唤起方式去叫
     };
     if (pending) pending.push(wake); else wake();
     return fmtT(id);
@@ -1070,6 +1232,7 @@ let hubLookup = null;
   const claimMs = agent => ((agents()[agent]?.wakeTimeoutSec || C.wakeClaimSec || 120) * 1000);
 
   const inflightWake = new Map();
+  const rotatingSeats = new Set();
   const activeWake = (gid, agent) => inflightWake.get(seatKey(gid, agent)) || q("SELECT * FROM wakes WHERE gid=? AND agent=? AND status IN ('running','sent','unknown') ORDER BY id DESC LIMIT 1").get(gid, agent);
   const remindText = (gid, agent, taskN) => `agent desk：你在 ${fmtS(gid)} 有新派活 ${fmtT(taskN)}。请读取：desk_read_task（seat=${fmtS(gid)}/${agent}, task=${fmtT(taskN)}），或运行 node "${path.join(config.toolDir || '', 'desk.mjs')}" task ${fmtT(taskN)} --seat ${fmtS(gid)}/${agent}`;
   function seatBusy(gid, agent) {
@@ -1095,7 +1258,7 @@ let hubLookup = null;
   }
   function cancelWakes(taskN) {
     q("UPDATE wakes SET status='cancelled' WHERE task=? AND status IN ('running','sent','unknown','unclaimed','failed')").run(taskN);
-    const r = q("UPDATE inbox SET done=1, outcome='recalled' WHERE done=0 AND task=? AND kind IN ('wake_fail','wake_unclaimed','watch_lost')").run(taskN);
+    const r = q("UPDATE inbox SET done=1, outcome='recalled' WHERE done=0 AND task=? AND kind IN ('wake_fail','wake_unclaimed','watch_lost','rotate_unknown')").run(taskN);
     if (r.changes) emit('inbox', {});
   }
   function failWake(id, reason, code = null) {
@@ -1120,26 +1283,52 @@ let hubLookup = null;
       AND NOT EXISTS (SELECT 1 FROM wakes w WHERE w.task=t.id) ORDER BY t.id LIMIT 1`).get(gid, agent);
     if (next) maybeWake(gid, agent, next.id);
   }
-  function maybeWake(gid, agent, taskN, { force = false, tries = 1 } = {}) {
+  function maybeWake(gid, agent, taskN, { force = false, tries = 1, skipAutoRotate = false } = {}) {
     const A = agents()[agent];
     if (C.enableCodexWake !== true || A?.wake !== 'E' || !A.wakeCmd) return null;
-    const t = q('SELECT status FROM tasks WHERE id=?').get(taskN);
+    if (q('SELECT archived FROM groups WHERE id=?').get(gid)?.archived) return null;
+    const t = q('SELECT status FROM tasks WHERE id=? AND gid=? AND agent=?').get(taskN, gid, agent);
     if (!t || !['queued', 'delivered'].includes(t.status)) return null;
     const sk = seatKey(gid, agent);
-    if (inflightWake.has(sk)) return null;
+    if (inflightWake.has(sk) || rotatingSeats.has(sk)) return null; // 同席位已有在途命令或正在接班，等其结束后再处理排队单
     if (!force && seatBusy(gid, agent)) return null;
     if (activeWake(gid, agent)) return null;
     const m = q('SELECT * FROM members WHERE gid=? AND agent=?').get(gid, agent);
     const session = String(m?.session || '');
-
+    // 仅在授权且空闲时检查上一轮输入用量，按阈值尝试自动接班。
+    if (!force && !skipAutoRotate && tries === 1 && autoRotateEnabled && session && UUID_RE.test(session) && isCodexSeat(m, A) && !sharedSession(session)) {
+      const busyTasks = q("SELECT COUNT(*) n FROM tasks WHERE gid=? AND agent=? AND status IN ('delivered','working')").get(gid, agent).n;
+      if (busyTasks === 0) {
+        const tok = readLatestTurnInputTokens(session);
+        if (tok.found && tok.inputTokens >= autoRotateTokens) {
+          rotateSeat(gid, agent, { by: 'auto', auto: true, reason: `单轮上下文 ${tok.inputTokens} >= ${autoRotateTokens}`, pendingTask: taskN })
+            .then(res => {
+              // 已切绑成功、投递结果未知、或已被后续操作取代（防重复派发）、任务/席位/绑定状态已变化、或失败未回滚时，绝不退回旧窗重唤
+              if (res?.rotated || res?.unknown || res?.superseded) return;
+              if (res?.skipped && ['task_state_changed', 'task_not_queued', 'member_removed', 'seat_state_changed', 'concurrent_change'].includes(res.skipped)) return;
+              if (res?.failed && res?.rolledBack === false) return;
+              maybeWake(gid, agent, taskN, { force, tries, skipAutoRotate: true });
+            })
+            .catch(() => {
+              const curT = q('SELECT status FROM tasks WHERE id=?').get(taskN);
+              const curM = q('SELECT session FROM members WHERE gid=? AND agent=?').get(gid, agent);
+              if (curT?.status === 'queued' && String(curM?.session || '').toLowerCase() === session.toLowerCase()) {
+                maybeWake(gid, agent, taskN, { force, tries, skipAutoRotate: true });
+              }
+            });
+          return null;
+        }
+      }
+    }
     const vars = { seat: `${fmtS(gid)}/${agent}`, task: fmtT(taskN), session, group: fmtS(gid) };
     const argv = [process.execPath, path.join(config.toolDir, 'adapters', 'codex-wake.mjs'), vars.seat, vars.task, vars.session];
     const cmd = argv.map(a => /[\s"]/.test(a) || !a ? JSON.stringify(a) : a).join(' ');
     const id = Number(q("INSERT INTO wakes(gid, agent, task, cmd, status, started, tries) VALUES(?,?,?,?,'running',?,?)").run(gid, agent, taskN, cmd, now(), tries).lastInsertRowid);
     const log = path.join(wakeDir, `${fmtT(taskN)}-W${id}.log`);
     q('UPDATE wakes SET log=? WHERE id=?').run(log, id);
-    if (A.wakeCmd.includes('{session}') && !session) { failWake(id, `席位没登记会话 ID，请用 desk join ${fmtS(gid)}/${agent} --session <会话ID>`); return id; }
-    if (!argv.length) { failWake(id, '唤起命令是空的'); return id; }
+    if (!session) { failWake(id, `席位没登记会话 ID，请用 desk join ${fmtS(gid)}/${agent} --session <会话ID>`); return id; }
+    if (sharedSession(session)) { failWake(id, '旧库中多个席位绑定同一会话，请先用 join --takeover 分别绑定独立会话'); return id; }
+    if (!UUID_RE.test(session) || !isCodexSeat(m, A)) { failWake(id, '方式 E 仅支持已绑定有效会话 UUID 的 Codex 席位'); return id; }
     let out = '', err = '', done = false, timer = null;
     const firstErr = () => (err.split(/\r?\n/).find(l => l.trim()) || '').trim().slice(0, 200);
 
@@ -1172,8 +1361,9 @@ let hubLookup = null;
     inflightWake.set(sk, { id, task: taskN });
     let child;
     try {
-      child = spawn(argv[0], argv.slice(1), { shell: false, windowsHide: true, cwd: config.toolDir || process.cwd(),
-        env: { ...process.env, DESK_SEAT: vars.seat, DESK_TASK: vars.task, DESK_SESSION: vars.session, DESK_GROUP: vars.group } });
+      const env = { ...process.env, DESK_SEAT: vars.seat, DESK_TASK: vars.task, DESK_SESSION: vars.session, DESK_GROUP: vars.group };
+      for (const k of Object.keys(env)) if (/^ANTIGRAVITY_|^AGENT_DESK_TOKEN$/i.test(k)) delete env[k];
+      child = spawn(argv[0], argv.slice(1), { shell: false, windowsHide: true, cwd: config.toolDir || process.cwd(), env });
     } catch (e) { finish(null, '唤起命令起不来：' + e.message); return id; }
     timer = setTimeout(() => { killTree(child.pid); finish(null, `唤起命令 ${C.wakeRunSec || 60} 秒没返回，已强制结束整棵进程；结果未知，先看原单有没有被领`, true); }, (C.wakeRunSec || 60) * 1000);
     child.stdout?.on('data', d => { if (out.length < 65536) out += d; });
@@ -1191,16 +1381,19 @@ let hubLookup = null;
     if (latest && ['running', 'sent', 'unknown', 'unclaimed', 'failed'].includes(latest.status)) {
       q("UPDATE wakes SET status='claimed', claimed_at=COALESCE(claimed_at, ?), ended=COALESCE(ended, ?) WHERE id=?").run(t, t, latest.id);
     }
-    const r = q("UPDATE inbox SET done=1, outcome='claimed' WHERE done=0 AND task=? AND kind IN ('wake_fail','wake_unclaimed','watch_lost')").run(taskN);
+    const r = q("UPDATE inbox SET done=1, outcome='claimed' WHERE done=0 AND task=? AND kind IN ('wake_fail','wake_unclaimed','watch_lost','rotate_unknown')").run(taskN);
     if (r.changes) emit('inbox', {});
   }
   function retryWake(taskN) {
     const t = q('SELECT * FROM tasks WHERE id=?').get(taskN); if (!t) throw new Error('没有这张单');
     if (!['queued', 'delivered'].includes(t.status)) throw new Error(`${fmtT(taskN)} 已经被领了（${t.status}），不用再唤起`);
+    if (C.enableCodexWake !== true) throw new Error('方式 E 未启用');
+    if (q('SELECT archived FROM groups WHERE id=?').get(t.gid)?.archived) throw new Error('群已归档，不能唤醒');
     if (agents()[t.agent]?.wake !== 'E') throw new Error(`${t.agent} 没登记唤起方式 E，只能复制提醒手动叫`);
+    if (rotatingSeats.has(seatKey(t.gid, t.agent))) throw new Error(`${t.agent} 正在自动接班换窗，等完成后再试`);
     if (activeWake(t.gid, t.agent)) throw new Error(`${t.agent} 有一次唤起还在进行，等它出结果`);
     if (seatBusy(t.gid, t.agent)) throw new Error(`${t.agent} 当前正在守候或有在做的单，不能重试唤起`);
-    q("UPDATE inbox SET done=1, outcome='retried' WHERE done=0 AND task=? AND kind IN ('wake_fail','wake_unclaimed','watch_lost')").run(taskN);
+    q("UPDATE inbox SET done=1, outcome='retried' WHERE done=0 AND task=? AND kind IN ('wake_fail','wake_unclaimed','watch_lost','rotate_unknown')").run(taskN);
     const tries = (q('SELECT MAX(tries) n FROM wakes WHERE task=?').get(taskN)?.n || 0) + 1;
     const id = maybeWake(t.gid, t.agent, taskN, { force: false, tries });
     emit('inbox', {});
@@ -1244,6 +1437,10 @@ let hubLookup = null;
   const watchLostSec = envNum('AGENT_DESK_WATCH_LOST_SEC', C.watchLostSec ?? 120);
   const graceMs = envNum('AGENT_DESK_WATCH_GRACE_SEC', (C.watchGraceMin ?? 8) * 60) * 1000;
   const hardMs = envNum('AGENT_DESK_WATCH_HARD_SEC', (C.watchHardMin ?? 20) * 60) * 1000;
+  const rotateCooldownMs = envNum('AGENT_DESK_ROTATE_COOLDOWN_SEC', (C.rotateCooldownMin ?? 10) * 60) * 1000;
+  const rotateFailCooldownMs = envNum('AGENT_DESK_ROTATE_FAIL_COOLDOWN_SEC', Math.round(rotateCooldownMs / 1000)) * 1000;
+  const autoRotateEnabled = codexSeats && (process.env.AGENT_DESK_AUTO_ROTATE != null ? process.env.AGENT_DESK_AUTO_ROTATE === '1' : C.autoRotateEnabled === true);
+  const autoRotateTokens = envNum('AGENT_DESK_AUTO_ROTATE_TOKENS', C.autoRotateTokens ?? 180000);
   setTimeout(() => { try { sweepAnswered(); emit('inbox', {}); } catch (e) { console.error('[answered sweep]', e.message); } }, 0);
   if (sweepSec > 0) setInterval(() => { try { wakeSweep(); } catch (e) { console.error('[wake sweep]', e.message); } }, sweepSec * 1000).unref?.();
   const inferCmdStatus = w => {
@@ -1349,12 +1546,34 @@ let hubLookup = null;
       return `[agent desk] 你在 ${fmtS(gid)}「${g.name}」被 @（${fmtM(r.msg)}，派活 ${fmtT(r.id)}）。${refTxt}先读任务：${read}`;
     }).join('\n');
   }
+  function flushWaiting(gid, agent) {
+    const sk = seatKey(gid, agent);
+    if (rotatingSeats.has(sk)) return;
+    const w = waiting.get(sk);
+    if (!w || !w.waiters.size) return;
+    if (!q("SELECT 1 FROM tasks WHERE gid=? AND agent=? AND status='queued' LIMIT 1").get(gid, agent)) return;
+    const fn = w.waiters.values().next().value;
+    w.waiters.delete(fn);
+    fn();
+  }
+  function kickOldWaiters(gid, agent, maxEpoch = Infinity) {
+    const w = waiting.get(seatKey(gid, agent));
+    if (!w) return 0;
+    let kicked = 0;
+    for (const k of [...w.kickers]) {
+      if ((k.epoch ?? 0) <= maxEpoch) { k(); kicked++; }
+    }
+    return kicked;
+  }
   function wait(seat, timeoutMs, signal) {
-    const { gid, agent } = parseSeat(seat);
+    const { gid, agent, mem } = parseSeat(seat);
+    const myEpoch = mem.epoch || 0;
     touch(gid, agent);
     const k = seatKey(gid, agent), w = W(k);
-    const first = takeQueued(gid, agent);
-    if (first.length) return Promise.resolve(notice(gid, agent, first));
+    if (!rotatingSeats.has(k)) {
+      const first = takeQueued(gid, agent);
+      if (first.length) return Promise.resolve(notice(gid, agent, first));
+    }
     w.count++; emit('seat', { gid });
     return new Promise(resolve => {
       let done = false;
@@ -1365,6 +1584,7 @@ let hubLookup = null;
       const fn = () => { const rows = takeQueued(gid, agent); finish(rows.length ? notice(gid, agent, rows) : null); };
 
       const kick = () => finish(`[agent desk] 席位 ${fmtS(gid)}/${agent} 已被新会话接班，本窗口停止守候，不要再领活或回复。`);
+      kick.epoch = myEpoch;
       w.waiters.add(fn); w.kickers.add(kick);
       const timer = setTimeout(() => finish(null), timeoutMs);
       signal?.addEventListener('abort', () => finish(null));
@@ -1384,7 +1604,8 @@ let hubLookup = null;
     const t = q('SELECT * FROM tasks WHERE id=?').get(parseT(task));
     if (!t || t.gid !== gid || t.agent !== agent) throw new Error(`${task} 不是派给 ${fmtS(gid)}/${agent} 的`);
     if (['queued', 'delivered'].includes(t.status)) setTask(t.id, 'working');
-    markClaimed(t.id);
+    if (!t.claimed_at && t.status !== 'cancelled') q('UPDATE tasks SET claimed_at=COALESCE(claimed_at, ?) WHERE id=?').run(now(), t.id);
+    markClaimed(t.id); // 唤起成功只认这一步：原单被读到
     touch(gid, agent);
     const g = q('SELECT * FROM groups WHERE id=?').get(gid);
     const m = q('SELECT * FROM messages WHERE id=?').get(t.msg);
@@ -1564,25 +1785,126 @@ let hubLookup = null;
     return `已发出 ${msg.id}${toList.length ? `（给用户）＋交接给 ${toList.join('、')}` : ''}${t ? `（${fmtT(t.id)} → ${failed ? 'failed' : progress ? '仍在做' : keepOpen ? '仍在做，等答复' : 'done'}）` : ''}${fileIds.length ? '，附件 ' + fileIds.map(fmtF).join('、') : ''}${card ? `，校准卡片（${card.role}）` : ''}`
       + (route?.notes?.length ? '\n' + route.notes.map(s => '· ' + s).join('\n') : '');
   }
-  function join(seat, { client = '', title = '', takeover = false, session = '' } = {}) {
+  // 调用方声明会话身份时，核对席位绑定。这不能代替客户端鉴权。
+  function assertThreadBinding(seat, callerThreadId) {
+    const tid = String(callerThreadId || '').trim();
+    if (!tid) return;
+    const { gid, agent, mem } = parseSeat(seat);
+    const bound = String(mem?.session || '').trim();
+    if (sharedSession(bound)) throw Object.assign(new Error('多个席位绑定同一会话，请用 join --takeover 分别绑定独立会话'), { status: 409 });
+    if (bound && bound.toLowerCase() !== tid.toLowerCase()) {
+      throw Object.assign(
+        new Error(`会话身份不匹配：当前会话与席位 ${fmtS(gid)}/${agent} 绑定的会话不一致，已拒绝操作`),
+        { status: 403 }
+      );
+    }
+  }
+  function join(seat, { client = '', title = '', takeover = false, session = '', callerThreadId = '', provision = '' } = {}) {
     const { gid, agent, mem: old } = parseSeat(seat);
     const first = !old.joined;
-    session = String(session || '').trim();
-    if (session) {
-      if (!/^[\w.:\-]{1,128}$/.test(session)) throw new Error('会话 ID 只能是字母、数字和 . : - _，最长 128 位');
-      q('UPDATE members SET session=? WHERE gid=? AND agent=?').run(session, gid, agent);
+    const effSession = String(session || callerThreadId || '').trim();
+    if (callerThreadId && effSession.toLowerCase() !== String(callerThreadId).trim().toLowerCase()) {
+      throw Object.assign(new Error('会话身份不匹配，--session 应与当前客户端会话一致'), { status: 403 });
+    }
+    const oldSession = String(old.session || '').trim();
+    const provStr = String(provision || '').trim();
+    let provId = null;
+    if (provStr) {
+      const pm = /^P0*(\d+)$/i.exec(provStr);
+      requireAntigravitySeats();
+      if (!effSession) throw Object.assign(new Error('凭代建单入群时须提供新会话 ID'), { status: 400 });
+      if (!pm) throw Object.assign(new Error(`无效的代建单号：${provStr}`), { status: 400 });
+      provId = Number(pm[1]);
+    }
+    if (effSession) {
+      if (!/^[\w.:\-]{1,128}$/.test(effSession)) throw new Error('会话 ID 只能是字母、数字和 . : - _，最长 128 位');
+      if (oldSession && oldSession.toLowerCase() !== effSession.toLowerCase() && !takeover) {
+        throw Object.assign(
+          new Error(`席位 ${fmtS(gid)}/${agent} 已绑定会话，当前会话不能静默覆盖；若是新会话接班请加 --takeover`),
+          { status: 403 }
+        );
+      }
+      if (archivingSessions.has(effSession.toLowerCase())) {
+        throw Object.assign(
+          new Error(`会话 ID ${effSession} 正在执行旧窗归档，请稍候重试`),
+          { status: 409 }
+        );
+      }
+      const clash = q("SELECT gid, agent FROM members WHERE lower(session)=lower(?) AND NOT (gid=? AND agent=?)").get(effSession, gid, agent);
+      if (clash) {
+        throw Object.assign(
+          new Error(`会话 ID ${effSession} 已被 ${fmtS(clash.gid)}/${clash.agent} 绑定，同一会话不能跨群或跨席位复用`),
+          { status: 409 }
+        );
+      }
     }
     const g = q('SELECT * FROM groups WHERE id=?').get(gid);
     const want = wantTitle(gid, agent);
     const stale = title ? (title !== want ? 1 : 0) : (old.title_stale || 0);
-    q('UPDATE members SET joined=COALESCE(joined, ?), client=?, title=?, last_seen=?, title_stale=? WHERE gid=? AND agent=?')
-      .run(now(), client || old.client || '', title || old.title || '', now(), stale, gid, agent);
+    const ag = agents()[agent];
+    const nextClient = client || old.client || '';
+    const nextOpenLink = effSession
+      ? (UUID_RE.test(effSession) && isCodexSeat({ agent, client: nextClient }, ag) ? `codex://threads/${effSession.toLowerCase()}` : '')
+      : (old.open_link || '');
+    const oldEpoch = old.epoch || 0;
+    const supersededTasks = [];
+    tx(() => {
+      const cur = q('SELECT * FROM members WHERE gid=? AND agent=?').get(gid, agent);
+      if (!cur) throw Object.assign(new Error(`${fmtS(gid)} 里没有成员 ${agent}`), { status: 404 });
+      if (provId != null) {
+        const p = q('SELECT * FROM provisions WHERE id=?').get(provId);
+        if (!p || g.archived || p.gid !== gid || p.agent !== agent || p.status !== 'open' || p.foreman_seat !== getForemanSeat()) {
+          throw Object.assign(new Error(`代建单 P${provId} 已失效或不属于 ${fmtS(gid)}/${agent}，已拒绝覆盖当前绑定`), { status: 409 });
+        }
+        if (p.task) {
+          const tk = q('SELECT status FROM tasks WHERE id=?').get(p.task);
+          if (!tk || tk.status === 'cancelled' || tk.status === 'failed') {
+            q("UPDATE provisions SET status='cancelled', updated=? WHERE id=?").run(now(), provId);
+            throw Object.assign(new Error(`代建单 P${provId} 关联的管家任务已取消或失败，已拒绝接管`), { status: 409 });
+          }
+        }
+        const curSess = String(cur.session || '').trim().toLowerCase();
+        const expSess = String(p.expected_session || '').trim().toLowerCase();
+        if ((cur.member_ver || 0) !== (p.member_ver || 0) || (cur.epoch || 0) !== (p.expected_epoch || 0) || curSess !== expSess) {
+          q("UPDATE provisions SET status='superseded', updated=? WHERE id=?").run(now(), provId);
+          throw Object.assign(new Error(`代建单 P${provId} 已过期（目标成员实例、原会话或 epoch 已变化），已拒绝覆盖当前绑定`), { status: 409 });
+        }
+      }
+      const curVer = cur.member_ver || 0;
+      const curEp = cur.epoch || 0;
+      if (effSession) {
+        const u = q('UPDATE members SET session=?, open_link=? WHERE gid=? AND agent=? AND COALESCE(member_ver,0)=? AND COALESCE(epoch,0)=?')
+          .run(effSession, nextOpenLink, gid, agent, curVer, curEp);
+        if (u.changes !== 1) throw Object.assign(new Error('席位状态并发变化，请重试'), { status: 409 });
+      }
+      q('UPDATE members SET joined=COALESCE(joined, ?), client=?, title=?, last_seen=?, title_stale=? WHERE gid=? AND agent=? AND COALESCE(member_ver,0)=?')
+        .run(now(), nextClient, title || old.title || '', now(), stale, gid, agent, curVer);
+      if (takeover && !first) {
+        q('UPDATE members SET epoch=COALESCE(epoch,0)+1 WHERE gid=? AND agent=? AND COALESCE(member_ver,0)=?').run(gid, agent, curVer);
+      }
+      if (provId != null) {
+        q("UPDATE provisions SET status='completed', updated=? WHERE id=?").run(now(), provId);
+      } else if (effSession || takeover) {
+        // 手动绑定/手动接班成功后，立刻作废本席位尚在途的所有旧代建单，防迟到代建窗口覆盖新绑定
+        const openProvs = q("SELECT id, task FROM provisions WHERE gid=? AND agent=? AND status='open'").all(gid, agent);
+        const tsNow = now();
+        for (const op of openProvs) {
+          q("UPDATE provisions SET status='superseded', updated=? WHERE id=?").run(tsNow, op.id);
+          if (op.task) {
+            const tk = q('SELECT status FROM tasks WHERE id=?').get(op.task);
+            if (tk && ['queued', 'delivered', 'working'].includes(tk.status)) {
+              q("UPDATE tasks SET status='cancelled', updated=? WHERE id=?").run(tsNow, op.task);
+              supersededTasks.push(op.task);
+            }
+          }
+        }
+      }
+    });
+    for (const tid of supersededTasks) cancelWakes(tid);
     if (first) sysMsg(gid, `${agent} 已入群${client ? '（' + client + '）' : ''}`);
     let kicked = 0;
     if (takeover && !first) {
-      q('UPDATE members SET epoch=COALESCE(epoch,0)+1 WHERE gid=? AND agent=?').run(gid, agent);
-      const w = waiting.get(seatKey(gid, agent));
-      if (w) { kicked = w.kickers.size; for (const k of [...w.kickers]) k(); }
+      kicked = kickOldWaiters(gid, agent, oldEpoch);
       sysMsg(gid, `${agent} 换了会话（接班）${client ? '：' + client : ''}${title ? '，窗口「' + title + '」' : ''}${kicked ? `，旧窗口的守候已结束` : ''}`);
     }
     emit('groups', {});
@@ -1594,6 +1916,522 @@ let hubLookup = null;
     if (takeover && !first) lines.push('', resume(seat));
     else lines.push(`接下来按你的唤醒方式守候；有派活时先 read_task。${first ? '' : '换了新会话接手这个席位的话，用 join --takeover，再看 resume。'}`);
     return lines.join('\n');
+  }
+  /**
+   * Codex 席位自动建新窗 / 优雅自接班（含冷却期熔断、先原子切绑再入队拉起、失败回滚、旧窗改名与尽力归档）
+   */
+  async function rotateSeat(seatOrGid, maybeAgentOrOpts = {}, maybeOpts = {}) {
+    if (!codexSeats) throw Object.assign(new Error('Codex 建窗和接班未启用，请先在配置中启用 enableCodexWake 和 enableCodexSeats'), { status: 403 });
+    let gid, agent, opts;
+    if (typeof seatOrGid === 'number') { gid = seatOrGid; agent = String(maybeAgentOrOpts || '').toLowerCase(); opts = maybeOpts || {}; }
+    else { ({ gid, agent } = parseSeat(seatOrGid)); opts = (maybeAgentOrOpts && typeof maybeAgentOrOpts === 'object') ? maybeAgentOrOpts : {}; }
+    const seat = `${fmtS(gid)}/${agent}`;
+    const sk = seatKey(gid, agent);
+    const m = q('SELECT * FROM members WHERE gid=? AND agent=?').get(gid, agent);
+    if (!m) throw new Error(`${fmtS(gid)} 里没有成员 ${agent}`);
+    const g = q('SELECT * FROM groups WHERE id=?').get(gid);
+    const ag = agents()[agent];
+    if (g?.archived) throw Object.assign(new Error(`${fmtS(gid)} 已归档，不能发起自动建窗或接班`), { status: 400 });
+    if (!isCodexSeat(m, ag)) {
+      throw Object.assign(new Error(`${seat} 不是 Codex 席位，暂不支持自动建窗接班`), { status: 400 });
+    }
+    if (rotatingSeats.has(sk)) {
+      if (opts.auto) return { rotated: false, skipped: 'rotating' };
+      throw Object.assign(new Error(`${seat} 正在执行接班换窗，请稍候`), { status: 409 });
+    }
+    if (inflightWake.has(sk)) {
+      if (opts.auto) return { rotated: false, skipped: 'inflight' };
+      throw Object.assign(new Error(`${seat} 有唤起命令正在执行，结束后再接班`), { status: 409 });
+    }
+    if (opts.auto) {
+      if (opts.pendingTask) {
+        const pt = q('SELECT gid, agent, status FROM tasks WHERE id=?').get(opts.pendingTask);
+        if (!pt || pt.gid !== gid || pt.agent !== agent || pt.status !== 'queued') {
+          return { rotated: false, skipped: 'task_not_queued' };
+        }
+      }
+      const busyTasks = q("SELECT COUNT(*) n FROM tasks WHERE gid=? AND agent=? AND status IN ('delivered','working')").get(gid, agent).n;
+      const otherOpen = q("SELECT COUNT(*) n FROM tasks WHERE gid=? AND agent=? AND status IN ('queued','delivered','working') AND id<>?").get(gid, agent, opts.pendingTask || 0).n;
+      if (seatBusy(gid, agent) || activeWake(gid, agent) || busyTasks > 0 || otherOpen > 0) return { rotated: false, skipped: 'busy' };
+    }
+    const sinceLast = now() - (m.last_rotate_ts || 0);
+    if (m.last_rotate_ts && rotateCooldownMs > 0 && sinceLast < rotateCooldownMs) {
+      const waitSec = Math.max(1, Math.ceil((rotateCooldownMs - sinceLast) / 1000));
+      if (opts.auto) {
+        if (!q("SELECT 1 FROM inbox WHERE done=0 AND kind='rotate_blocked' AND gid=? AND agent=?").get(gid, agent)) {
+          const msg = `${seat} 触发自动换班但处于冷却期（还差 ${waitSec} 秒），已熔断拦截，按原会话继续或请人工处理`;
+          sysMsg(gid, msg);
+          q('INSERT INTO inbox(kind, gid, agent, text, data, ts) VALUES(?,?,?,?,?,?)').run('rotate_blocked', gid, agent, msg, JSON.stringify({ seat, waitSec, reason: opts.reason || '' }), now());
+          emit('inbox', {});
+        }
+        return { rotated: false, blocked: 'cooldown', waitSec };
+      }
+      if (!opts.force) {
+        throw Object.assign(new Error(`${seat} 刚在 ${Math.round(sinceLast / 1000)} 秒前接班过，冷却期还差 ${waitSec} 秒，已拦停防循环`), { status: 429 });
+      }
+    }
+    // 失败退避：自动换班上次明确失败后进入退避期，防止连续派活重复建出孤儿会话
+    const sinceFail = now() - (m.last_rotate_fail_ts || 0);
+    if (opts.auto && m.last_rotate_fail_ts && rotateFailCooldownMs > 0 && sinceFail < rotateFailCooldownMs) {
+      const waitSec = Math.max(1, Math.ceil((rotateFailCooldownMs - sinceFail) / 1000));
+      if (!q("SELECT 1 FROM inbox WHERE done=0 AND kind='rotate_blocked' AND gid=? AND agent=?").get(gid, agent)) {
+        const msg = `${seat} 上次自动换班失败，处于失败退避期（还差 ${waitSec} 秒），已拦截防重复建孤儿会话，按原会话继续`;
+        sysMsg(gid, msg);
+        q('INSERT INTO inbox(kind, gid, agent, text, data, ts) VALUES(?,?,?,?,?,?)').run('rotate_blocked', gid, agent, msg, JSON.stringify({ seat, waitSec, blocked: 'fail_backoff', reason: opts.reason || '' }), now());
+        emit('inbox', {});
+      }
+      return { rotated: false, blocked: 'fail_backoff', waitSec };
+    }
+    rotatingSeats.add(sk);
+    let stayedUnknown = false;
+    try {
+      if (String(opts.handoff || '').trim()) handoff(seat, opts.handoff);
+      const oldSession = String(m.session || '').trim();
+      const oldOpenLink = String(m.open_link || '');
+      const oldTitle = String(m.title || '');
+      const oldTitleStale = m.title_stale || 0;
+      const oldEpoch = m.epoch || 0;
+      const oldJoined = m.joined || null;
+      const oldLastRotateTs = m.last_rotate_ts || 0;
+      const oldMemberVer = m.member_ver || 0;
+      const oldAdded = m.added || 0;
+      const newTitle = wantTitle(gid, agent);
+      let cwd = String(opts.cwd || '').trim();
+      if (!cwd && oldSession && UUID_RE.test(oldSession) && !sharedSession(oldSession)) {
+        const prevCwd = readLatestTurnInputTokens(oldSession).cwd;
+        if (prevCwd && fs.existsSync(prevCwd)) cwd = prevCwd;
+      }
+      if (!cwd) cwd = config.toolDir || dataDir;
+      const developerInstructions = [
+        `你是 Agent Desk 席位 ${seat}（${fmtS(gid)}「${g.name}」${g.project ? `，项目：${g.project}` : ''}${m.role ? `，职位：${m.role}` : ''}）的专属持久会话。`,
+        `严禁操作除 ${seat} 以外的任何席位；所有回复与交活必须通过 desk.mjs 对 ${seat} 执行。`,
+      ].join('\n');
+      const effModel = String(opts.model ?? m.model ?? '').trim();
+      const effEffort = String(opts.reasoningEffort ?? m.reasoning_effort ?? '').trim();
+      // 第 1-3 步：短生命周期 app-server 建新窗 + 命名（附带席位指定的模型与思考强度），并等待完全退出释放写锁
+      let created;
+      try {
+        created = await createCodexThreadOnly({ cwd, title: newTitle, developerInstructions, model: effModel, reasoningEffort: effEffort, codexBin: opts.codexBin });
+      } catch (e) {
+        if (opts.auto) {
+          q('UPDATE members SET last_rotate_fail_ts=? WHERE gid=? AND agent=? AND COALESCE(member_ver,0)=? AND COALESCE(added,0)=?').run(now(), gid, agent, oldMemberVer, oldAdded);
+        }
+        throw e;
+      }
+      const newSession = created.threadId;
+      const newOpenLink = created.openLink;
+      const ts = now();
+      const newEpoch = oldJoined ? oldEpoch + 1 : oldEpoch;
+      // 原子 CAS 切绑：二次核验成员实例（member_ver/added）、旧 session/epoch 未被并发接管或移出重加，且自动换班时待办与席位仍空闲
+      let abortReason = null;
+      let titleChangedDuringCreate = false;
+      tx(() => {
+        const cur = q('SELECT * FROM members WHERE gid=? AND agent=?').get(gid, agent);
+        if (!cur) { abortReason = 'member_removed'; return; }
+        if (q('SELECT archived FROM groups WHERE id=?').get(gid)?.archived) { abortReason = 'seat_state_changed'; return; }
+        if ((cur.member_ver || 0) !== oldMemberVer || (cur.added || 0) !== oldAdded
+          || String(cur.session || '').trim().toLowerCase() !== oldSession.toLowerCase()
+          || (cur.epoch || 0) !== oldEpoch) {
+          abortReason = 'concurrent_change';
+          return;
+        }
+        if (opts.pendingTask) {
+          const pt = q('SELECT gid, agent, status FROM tasks WHERE id=?').get(opts.pendingTask);
+          if (!pt || pt.gid !== gid || pt.agent !== agent || pt.status !== 'queued') {
+            abortReason = 'task_state_changed';
+            return;
+          }
+        }
+        if (opts.auto) {
+          const busyTasks = q("SELECT COUNT(*) n FROM tasks WHERE gid=? AND agent=? AND status IN ('delivered','working')").get(gid, agent).n;
+          const wNow = waiting.get(sk);
+          if (busyTasks > 0 || (wNow && wNow.count > 0) || activeWake(gid, agent)) {
+            abortReason = 'seat_state_changed';
+            return;
+          }
+        }
+        const clash = q("SELECT gid, agent FROM members WHERE lower(session)=lower(?) AND NOT (gid=? AND agent=?)").get(newSession, gid, agent);
+        if (clash) throw Object.assign(new Error(`新会话 ${newSession} 与 ${fmtS(clash.gid)}/${clash.agent} 冲突`), { status: 409 });
+        const curWantTitle = wantTitle(gid, agent);
+        titleChangedDuringCreate = curWantTitle !== newTitle;
+        const upd = q(`UPDATE members SET session=?, open_link=?, joined=COALESCE(joined, ?), title=?, title_stale=?, epoch=?, last_rotate_ts=?, last_seen=?
+          WHERE gid=? AND agent=? AND COALESCE(member_ver,0)=? AND COALESCE(added,0)=? AND lower(COALESCE(session,''))=lower(?) AND COALESCE(epoch,0)=?`)
+          .run(newSession, newOpenLink, ts, newTitle, titleChangedDuringCreate ? 1 : 0, newEpoch, ts, ts, gid, agent, oldMemberVer, oldAdded, oldSession, oldEpoch);
+        if (upd.changes !== 1) { abortReason = 'concurrent_change'; }
+      });
+      if (abortReason) {
+        if (opts.auto) return { rotated: false, skipped: abortReason, orphanedThread: newSession };
+        const msgMap = {
+          member_removed: `${seat} 在建窗期间已被移出群，已中止切绑（未入队新会话 ${newSession.slice(0, 8)}）`,
+          concurrent_change: `${seat} 在建窗期间已被其他会话接管或席位已变更，已中止切绑以免覆盖新绑定（未入队新会话 ${newSession.slice(0, 8)}）`,
+          task_state_changed: `${seat} 对应待办状态已变化，已中止切绑（未入队新会话 ${newSession.slice(0, 8)}）`,
+        };
+        throw Object.assign(new Error(msgMap[abortReason] || `${seat} 状态已变化，已中止切绑`), { status: 409, code: abortReason, orphanedThread: newSession });
+      }
+      lastSyncedDesktopTitle.set(newSession.toLowerCase(), newTitle);
+      const stillOwns = () => {
+        const cur = q('SELECT * FROM members WHERE gid=? AND agent=?').get(gid, agent);
+        return !!cur && !q('SELECT archived FROM groups WHERE id=?').get(gid)?.archived && (cur.member_ver || 0) === oldMemberVer && (cur.added || 0) === oldAdded
+          && String(cur.session || '').trim().toLowerCase() === newSession.toLowerCase()
+          && (cur.epoch || 0) === newEpoch;
+      };
+      const deskCli = path.join(config.toolDir || '', 'desk.mjs');
+      const wakeMode = ag?.wake || '';
+      const idleHint = {
+        A: `处理完或无待办时，请后台重启守候：node "${deskCli}" watch ${seat}。`,
+        B: `处理完或无待办时，请调用 desk_wait（或运行 node "${deskCli}" wait ${seat}）继续守候。`,
+        C: `处理完或无待办时，请保持定时调用 desk_inbox（或 node "${deskCli}" inbox ${seat}）。`,
+        D: `处理完或无待办时，无需后台守候，等用户提醒后再查 desk inbox。`,
+        E: `处理完或无待办时，可结束本回合等待 Agent Desk 派活唤起。`,
+      }[wakeMode] || '处理完或无待办时，请按该席位登记的唤醒方式继续守候或等待唤起。';
+      const taskHint = opts.pendingTask
+        ? `随后领取并处理派活 ${fmtT(opts.pendingTask)}（node "${deskCli}" task ${fmtT(opts.pendingTask)} --seat ${seat}），完成后用 desk reply 回群。${idleHint}`
+        : `随后按 resume 里的未交单继续处理；${idleHint}`;
+      const wakeMsg = `Agent Desk ${oldSession ? '自动接班' : '新席位建窗'}通知。你的唯一席位是 ${seat}（${fmtS(gid)}「${g.name}」）。`
+        + `请先运行 node "${deskCli}" resume ${seat} 查看群公告、交接留言与待办。${taskHint}`;
+      // 第 4 步：入队；先不踢旧守候，按入队结果三分处理，并在返回后复核仍持有本席位
+      let qRes;
+      try {
+        qRes = await queueCodexMessage(newSession, wakeMsg, { codexBin: opts.codexBin });
+      } catch (e) {
+        if (e?.exitCode === 3) {
+          // 未知回执：先复核席位是否已被后续操作取代；未被取代时才按「保留新绑」记录与告警，绝不回滚或回投旧窗
+          const ownedNow = stillOwns();
+          const nowTs = now();
+          if (!ownedNow) {
+            return {
+              rotated: false, unknown: true, superseded: true, queued: false, uriLaunched: false, claimConfirmed: false,
+              seat, oldSession, newSession, epoch: newEpoch, reason: e.message || '投递结果未知（期间席位已被后续操作取代）',
+            };
+          }
+          stayedUnknown = true;
+          kickOldWaiters(gid, agent, oldEpoch);
+          let wakeStatus = 'unknown';
+          if (opts.pendingTask) {
+            const pt = q('SELECT status, updated, claimed_at FROM tasks WHERE id=?').get(opts.pendingTask);
+            wakeStatus = !pt || pt.status === 'cancelled' ? 'cancelled' : (['queued', 'delivered'].includes(pt.status) ? 'unknown' : 'claimed');
+            const claimedAt = wakeStatus === 'claimed' ? (pt?.claimed_at || pt?.updated || nowTs) : null;
+            q("INSERT INTO wakes(gid, agent, task, cmd, status, cmd_status, started, sent, cmd_ended, ended, claimed_at, code, reason, tries) VALUES(?,?,?,?,?,'unknown',?,?,?,?,?,3,?,1)")
+              .run(gid, agent, opts.pendingTask, `codex-seat rotate -> ${newSession}`, wakeStatus, ts, nowTs, nowTs, nowTs, claimedAt, e.message || '投递结果未知');
+          }
+          if (titleChangedDuringCreate || wantTitle(gid, agent) !== newTitle) {
+            syncCodexTitleAsync(gid, agent);
+          }
+          // 仅对仍需人工核对的未闭环任务（或无 pendingTask 的手动操作）写入 rotate_unknown 告警
+          if (!opts.pendingTask || wakeStatus === 'unknown') {
+            const alertText = `${seat} 接班切绑到 ${newSession.slice(0, 8)} 但入队结果未知：${e.message || '未收到回执'}。已保留新会话绑定并暂停归档旧窗，请先核查原单/新窗状态`;
+            sysMsg(gid, alertText);
+            const taskMsg = opts.pendingTask ? (q('SELECT msg FROM tasks WHERE id=?').get(opts.pendingTask)?.msg ?? null) : null;
+            q('INSERT INTO inbox(kind, gid, agent, task, msg, text, data, ts) VALUES(?,?,?,?,?,?,?,?)')
+              .run('rotate_unknown', gid, agent, opts.pendingTask || null, taskMsg, alertText,
+                JSON.stringify({ seat, oldSession, newSession, epoch: newEpoch, reason: e.message || '', copy: opts.pendingTask ? remindText(gid, agent, opts.pendingTask) : null }), nowTs);
+            emit('inbox', {});
+          }
+          emit('groups', {}); emit('task', { gid });
+          return {
+            rotated: false, unknown: true, superseded: false, queued: false, uriLaunched: false, claimConfirmed: false,
+            seat, oldSession, newSession, openLink: newOpenLink, epoch: newEpoch, reason: e.message || '投递结果未知',
+          };
+        }
+        // 明确拒绝：CAS 回滚（仅当成员实例 + newSession + newEpoch 仍归属本轮时才回滚），并按最新群名重算 title_stale、记失败退避；不踢旧守候！
+        const failTs = now();
+        let rolledBack = false;
+        let rbNeedSync = false;
+        tx(() => {
+          const curWant = wantTitle(gid, agent);
+          const rbStale = oldTitle ? (oldTitle !== curWant ? 1 : 0) : (oldTitleStale || (curWant !== newTitle ? 1 : 0));
+          const rb = q(`UPDATE members
+            SET session=?, open_link=?, joined=?, title=?, title_stale=?, epoch=?, last_rotate_ts=?, last_rotate_fail_ts=?
+            WHERE gid=? AND agent=? AND COALESCE(member_ver,0)=? AND COALESCE(added,0)=? AND lower(COALESCE(session,''))=lower(?) AND COALESCE(epoch,0)=?`)
+            .run(oldSession, oldOpenLink, oldJoined, oldTitle, rbStale, oldEpoch, oldLastRotateTs, failTs, gid, agent, oldMemberVer, oldAdded, newSession, newEpoch);
+          rolledBack = rb.changes === 1;
+          rbNeedSync = rolledBack && !!rbStale;
+          if (!rolledBack) {
+            q('UPDATE members SET last_rotate_fail_ts=? WHERE gid=? AND agent=? AND COALESCE(member_ver,0)=? AND COALESCE(added,0)=?').run(failTs, gid, agent, oldMemberVer, oldAdded);
+          }
+        });
+        if (rbNeedSync) syncCodexTitleAsync(gid, agent);
+        emit('groups', {});
+        if (opts.auto) {
+          return { rotated: false, failed: true, rolledBack, orphanedThread: newSession, reason: e.message || String(e) };
+        }
+        throw e;
+      }
+      // 入队返回后复核：若等待回执期间席位已被手动接班或移出，立刻停止 URI 拉起、旧窗处理与成功通知
+      if (!stillOwns()) {
+        return {
+          rotated: false, superseded: true, queued: true, receiptId: qRes.receiptId, uriLaunched: false, claimConfirmed: false,
+          seat, oldSession, newSession, epoch: newEpoch,
+        };
+      }
+      // 入队明确成功且仍持有本席位：踢旧世代守候、按实触发桌面 URI（诚实反映 uriLaunched）
+      kickOldWaiters(gid, agent, oldEpoch);
+      let uriLaunched = false;
+      try {
+        uriLaunched = !!launchCodexWakeUri(newSession, { launcher: opts.uriLauncher });
+      } catch { /* 桌面拉起失败不回滚已入队的切绑 */ }
+      if (titleChangedDuringCreate || wantTitle(gid, agent) !== newTitle) {
+        syncCodexTitleAsync(gid, agent);
+      }
+      if (opts.pendingTask) {
+        const nowTs = now();
+        const pt = q('SELECT status, updated, claimed_at FROM tasks WHERE id=?').get(opts.pendingTask);
+        const wakeStatus = !pt || pt.status === 'cancelled' ? 'cancelled' : (['queued', 'delivered'].includes(pt.status) ? 'sent' : 'claimed');
+        const claimedAt = wakeStatus === 'claimed' ? (pt?.claimed_at || pt?.updated || nowTs) : null;
+        q("INSERT INTO wakes(gid, agent, task, cmd, status, cmd_status, started, sent, cmd_ended, ended, claimed_at, code, tries) VALUES(?,?,?,?,?,'sent',?,?,?,?,?,0,1)")
+          .run(gid, agent, opts.pendingTask, `codex-seat rotate -> ${newSession}`, wakeStatus, ts, nowTs, nowTs, nowTs, claimedAt);
+        emit('task', { gid });
+      }
+      // 旧窗尽力标记与归档：改名前、改名返回后归档前均复核旧会话未被重新绑定，且归档期间加 archivingSessions 互斥锁
+      let oldRenamed = false, oldArchived = false, oldArchiveLocked = false, oldRebound = false;
+      if (oldSession && UUID_RE.test(oldSession) && stillOwns() && !q("SELECT 1 FROM members WHERE lower(session)=lower(?)").get(oldSession)) {
+        const lowOld = oldSession.toLowerCase();
+        const markName = oldTitle.startsWith('[已接班]') ? oldTitle : `[已接班] ${oldTitle || newTitle}`;
+        try {
+          lastSyncedDesktopTitle.set(lowOld, markName);
+          await renameCodexThread(oldSession, markName, { codexBin: opts.codexBin });
+          oldRenamed = true;
+        } catch { /* 不阻断 */ }
+        // 改名返回后再次核对：若期间旧会话被重新接回任意席位，立刻跳过归档并恢复其正确标题！
+        const rebound = q('SELECT gid, agent FROM members WHERE lower(session)=lower(?)').get(oldSession);
+        if (rebound) {
+          oldRebound = true;
+          oldRenamed = false;
+          syncCodexTitleAsync(rebound.gid, rebound.agent);
+        } else if (stillOwns()) {
+          archivingSessions.add(lowOld);
+          try {
+            const ar = await archiveCodexThread(oldSession, { codexBin: opts.codexBin });
+            oldArchived = !!ar.archived; oldArchiveLocked = !!ar.locked;
+          } catch { /* 不阻断 */ }
+          finally { archivingSessions.delete(lowOld); }
+        }
+      }
+      if (!stillOwns()) {
+        return {
+          rotated: false, superseded: true, queued: true, receiptId: qRes.receiptId, uriLaunched, claimConfirmed: false,
+          seat, oldSession, newSession, epoch: newEpoch, oldRenamed, oldArchived, oldArchiveLocked, oldRebound,
+        };
+      }
+      const shortNew = newSession.slice(0, 8);
+      const shortOld = oldSession ? oldSession.slice(0, 8) : '';
+      const modeLabel = oldSession ? `自动接班（epoch ${newEpoch}，${shortOld} → ${shortNew}）` : `自动建窗（${shortNew}）`;
+      const reasonTxt = opts.reason ? `，原因：${opts.reason}` : '';
+      const oldTxt = oldSession ? `；旧窗${oldRebound ? '已重新接回（跳过归档并恢复标题）' : (oldRenamed ? '已标 [已接班]' : '改名失败')}${oldArchived ? '并归档' : oldArchiveLocked ? '（桌面占锁未归档）' : ''}` : '';
+      sysMsg(gid, `${agent} 完成${modeLabel}${reasonTxt}${oldTxt}`);
+      emit('groups', {});
+      return {
+        rotated: true, queued: true, receiptId: qRes.receiptId, uriLaunched, claimConfirmed: false,
+        seat, oldSession, newSession, openLink: newOpenLink, epoch: newEpoch,
+        model: created.model || effModel, reasoningEffort: created.reasoningEffort || effEffort,
+        oldRenamed, oldArchived, oldArchiveLocked, oldRebound,
+      };
+    } finally {
+      rotatingSeats.delete(sk);
+      flushWaiting(gid, agent);
+      if (!opts.pendingTask && !stayedUnknown) drainQueuedWake(gid, agent);
+    }
+  }
+  // 用户指定一个已入群的 Antigravity 席位处理代建和巡检。
+  function setForemanSeat(seat = '') {
+    const clean = String(seat || '').trim();
+    if (clean) requireAntigravitySeats();
+    const prevFm = getMeta('foreman_seat').trim();
+    if (!clean) {
+      if (prevFm) cancelProvisions({ foremanSeat: prevFm, status: 'cancelled' });
+      clearForemanAutoFields();
+      setMeta('foreman_seat', '');
+      emit('groups', {});
+      return { foreman: '' };
+    }
+    const { gid, agent, mem } = parseSeat(clean);
+    const g = q('SELECT archived FROM groups WHERE id=?').get(gid);
+    if (!g || g.archived) {
+      throw Object.assign(new Error(`${fmtS(gid)} 已归档，不能将已归档群里的席位设为席位管家`), { status: 400 });
+    }
+    const ag = agents()[agent];
+    if (!isAntigravitySeat(mem, ag)) {
+      throw Object.assign(new Error(`${fmtS(gid)}/${agent} 不是 Antigravity 席位，只有 Antigravity 席位持有本地 ConversationService 接口，能担任席位管家`), { status: 400 });
+    }
+    if (!mem.joined) {
+      throw Object.assign(new Error(`${fmtS(gid)}/${agent} 尚未入群，不能设为席位管家；请先让它入群并开启守候`), { status: 400 });
+    }
+    const canonical = `${fmtS(gid)}/${agent}`;
+    if (prevFm && prevFm.toLowerCase() !== canonical.toLowerCase()) {
+      // 改派管家时作废旧管家上所有未完成的代建/接班单，保证同一目标至多只有 1 张有效单
+      cancelProvisions({ foremanSeat: prevFm, status: 'superseded' });
+      clearForemanAutoFields();
+    }
+    setMeta('foreman_seat', canonical);
+    const roleFilled = !mem.role;
+    const dutyFilled = !mem.duty;
+    if (roleFilled || dutyFilled) {
+      setSeatRole(gid, agent, {
+        ...(roleFilled ? { role: '管家' } : {}),
+        ...(dutyFilled ? { duty: FOREMAN_DUTY } : {}),
+      });
+      setMeta('foreman_auto', JSON.stringify({ seat: canonical, roleFilled, dutyFilled }));
+    }
+    sysMsg(gid, `${agent} 已设为全站 Antigravity 席位管家（负责代建新窗、巡检席位、清理残留与记录问题）`);
+    emit('groups', {});
+    return { foreman: canonical };
+  }
+  // 管家在自己的终端运行指令。PowerShell 和 POSIX shell 对单引号的转义约定不同。
+  const quoteArg = value => {
+    // PowerShell 也把弯引号当作字符串界定符。
+    const text = String(value).replace(/[\r\n\0]/g, ' ').replace(/[\u2018-\u201B]/g, "'");
+    return "'" + text.replace(/'/g, process.platform === 'win32' ? "''" : "'\"'\"'") + "'";
+  };
+  // 代建单按席位实例去重，接管时再次核对绑定。
+  function requestAntigravityProvision(gid, agent, { reason = '', model = '', reasoningEffort = '', mode = 'create', pendingTask = null } = {}) {
+    requireAntigravitySeats();
+    const g = q('SELECT archived FROM groups WHERE id=?').get(gid);
+    if (!g) throw Object.assign(new Error(`没有群 ${fmtS(gid)}`), { status: 404 });
+    if (g.archived) throw Object.assign(new Error(`${fmtS(gid)} 已归档，不能发起自动建窗或接班`), { status: 400 });
+    const m = q('SELECT * FROM members WHERE gid=? AND agent=?').get(gid, agent);
+    if (!m) throw Object.assign(new Error(`${fmtS(gid)} 里没有成员 ${agent}`), { status: 404 });
+    const ag = agents()[agent];
+    if (!isAntigravitySeat(m, ag)) throw Object.assign(new Error(`${fmtS(gid)}/${agent} 不是 Antigravity 席位`), { status: 400 });
+    const targetSeat = `${fmtS(gid)}/${agent}`;
+    const effMode = mode === 'rotate' ? 'rotate' : 'create';
+    const curSess = String(m.session || '').trim();
+    if (effMode === 'create' && curSess) {
+      return {
+        existing: true, delegated: false, mode: effMode, targetSeat,
+        session: curSess, openLink: seatOpenLink(m, ag),
+        reason: '席位已绑定会话，create 模式不替换原绑定；如需换窗请使用接班（rotate）',
+      };
+    }
+    const fmSeat = getForemanSeat();
+    if (!fmSeat) {
+      throw Object.assign(new Error('请先在活跃群的 Antigravity 成员菜单中指定已入群的席位管家'), { status: 400 });
+    }
+    const { gid: fgid, agent: fagent, mem: fmem } = parseSeat(fmSeat);
+    const fg = q('SELECT archived FROM groups WHERE id=?').get(fgid);
+    if (!fg || fg.archived || !fmem?.joined) {
+      throw Object.assign(new Error(`席位管家 ${fmSeat} 当前不可用（未入群或所在群已归档），请重新指定席位管家`), { status: 400 });
+    }
+    const targetTitle = wantTitle(gid, agent);
+    const effModel = String(model || m.model || '').trim();
+    const effEffort = String(reasoningEffort || m.reasoning_effort || '').trim();
+    const resolvedModel = resolveAntigravityModel(effModel, effEffort);
+    const curVer = m.member_ver || 0;
+    const curEpoch = m.epoch || 0;
+    // 检查本目标现有 open 代建单：同实例/同世代/同模式/同管家且任务仍在途 → 直接复用去重；否则先作废旧单确保至多 1 张有效单
+    const openRows = q("SELECT * FROM provisions WHERE gid=? AND agent=? AND status='open' ORDER BY id DESC").all(gid, agent);
+    for (const prev of openRows) {
+      const sameSnap = (prev.member_ver || 0) === curVer
+        && (prev.expected_epoch || 0) === curEpoch
+        && String(prev.expected_session || '').trim().toLowerCase() === curSess.toLowerCase()
+        && prev.mode === effMode
+        && prev.foreman_seat.toLowerCase() === fmSeat.toLowerCase();
+      const aliveTask = prev.task ? q("SELECT id, msg, status FROM tasks WHERE id=? AND status IN ('queued','delivered','working')").get(prev.task) : null;
+      if (sameSnap && aliveTask) {
+        return {
+          delegated: true, deduplicated: true, provisionId: 'P' + prev.id, mode: effMode, targetSeat, foremanSeat: fmSeat,
+          task: fmtT(aliveTask.id), msg: aliveTask.msg ? fmtM(aliveTask.msg) : null,
+          title: prev.title || targetTitle, model: effModel, reasoningEffort: effEffort, resolvedModel: prev.resolved_model || resolvedModel,
+        };
+      }
+      // 过期的旧 open 单（成员重加/换世代/换管家/旧单已结束）全部作废
+      q("UPDATE provisions SET status='superseded', updated=? WHERE id=?").run(now(), prev.id);
+      if (aliveTask) {
+        q("UPDATE tasks SET status='cancelled', updated=? WHERE id=?").run(now(), aliveTask.id);
+        cancelWakes(aliveTask.id);
+      }
+    }
+
+    const ts = now();
+    const ins = q(`INSERT INTO provisions(gid, agent, member_ver, expected_session, expected_epoch, mode, foreman_seat, status, resolved_model, title, created, updated)
+      VALUES(?,?,?,?,?,?,?,'open',?,?,?,?)`).run(gid, agent, curVer, curSess, curEpoch, effMode, fmSeat, resolvedModel, targetTitle, ts, ts);
+    const provId = Number(ins.lastInsertRowid);
+    const provCode = 'P' + provId;
+
+    const adapterPath = path.join(config.toolDir || '', 'adapters', 'antigravity-seat.mjs');
+    const isSelfRotate = targetSeat.toLowerCase() === fmSeat.toLowerCase() && effMode === 'rotate';
+    const cmdParts = isSelfRotate
+      ? [
+          `node ${quoteArg(adapterPath)} self-rotate`,
+          `--seat ${targetSeat}`,
+          `--title ${quoteArg(targetTitle)}`,
+          `--model ${quoteArg(resolvedModel)}`,
+          `--provision ${provCode}`,
+          ...(effEffort ? [`--effort ${quoteArg(effEffort)}`] : []),
+          ...(reason ? [`--reason ${quoteArg(reason)}`] : []),
+        ]
+      : [
+          `node ${quoteArg(adapterPath)} create`,
+          `--seat ${targetSeat}`,
+          `--title ${quoteArg(targetTitle)}`,
+          `--model ${quoteArg(resolvedModel)}`,
+          `--provision ${provCode}`,
+          ...(effEffort ? [`--effort ${quoteArg(effEffort)}`] : []),
+          ...(effMode === 'create' ? ['--no-takeover'] : []),
+          ...(reason ? [`--reason ${quoteArg(reason)}`] : []),
+          ...(pendingTask ? [`--task ${fmtT(pendingTask)}`] : []),
+        ];
+    const act = isSelfRotate ? '管家自身接班' : (effMode === 'rotate' ? '自动接班 / 断线自愈' : '自动建窗入群');
+    const guardNote = isSelfRotate
+      ? '本单为席位管家自身接班：先写交接留言、创建独立顶层新会话并确认新会话已入群接管后再归档旧窗。'
+      : (effMode === 'create'
+        ? `代建单 ${provCode}（member_ver=${curVer}，--no-takeover）：最终入群将由服务端事务核验代建单有效性，若期间已有绑定或移出重加切勿覆写。`
+        : `代建单 ${provCode}（member_ver=${curVer}，epoch=${curEpoch}）：最终入群将由服务端事务核验代建单与原绑定一致，若期间已被手动接班将自动拒绝覆写。`);
+    const text = `@${fagent} 【席位管家任务 · ${act} · ${provCode}】请为席位 ${targetSeat} 创建顶层独立 Antigravity 会话（模型：${resolvedModel}${effEffort ? `，思考强度：${effEffort}` : ''}；标题：${targetTitle}）。${guardNote}\n`
+      + `请核对目标再执行以下命令，参数中的文本仅供传值。\n\`\`\`\n${cmdParts.join(' ')}\n\`\`\`\n`
+      + `完成后只回复代建单号和处理结果，不要粘贴会话 ID、凭据或本机路径。结束前请重启后台守候。`;
+    const posted = postMessage({ gid: fgid, sender: 'user', text }, fagent);
+    const taskId = posted.tasks[0] ? parseT(posted.tasks[0]) : null;
+    q('UPDATE provisions SET task=?, msg=?, updated=? WHERE id=?').run(taskId, posted.msg?.n || null, now(), provId);
+    if (fgid !== gid) {
+      sysMsg(gid, `已派席位管家 ${fmSeat} 为 ${targetSeat} 执行「${act}」（${provCode}，模型：${resolvedModel}，派活 ${posted.tasks[0] || ''}）`);
+    }
+    emit('groups', {});
+    return {
+      delegated: true,
+      deduplicated: false,
+      provisionId: provCode,
+      mode: effMode,
+      selfRotate: isSelfRotate,
+      targetSeat,
+      foremanSeat: fmSeat,
+      task: posted.tasks[0] || null,
+      msg: posted.msg?.id || null,
+      title: targetTitle,
+      model: effModel,
+      reasoningEffort: effEffort,
+      resolvedModel,
+    };
+  }
+  /** 派席位管家执行全站席位巡检、残留旧窗清理与异常问题记录 */
+  function requestSeatAudit({ cleanup = false, reason = '' } = {}) {
+    requireAntigravitySeats();
+    const fmSeat = getForemanSeat();
+    if (!fmSeat) {
+      throw Object.assign(new Error('请先在活跃群的 Antigravity 成员菜单中指定已入群的席位管家'), { status: 400 });
+    }
+    const { gid: fgid, agent: fagent, mem: fmem } = parseSeat(fmSeat);
+    const fg = q('SELECT archived FROM groups WHERE id=?').get(fgid);
+    if (!fg || fg.archived || !fmem?.joined) {
+      throw Object.assign(new Error(`席位管家 ${fmSeat} 当前不可用（未入群或所在群已归档），请重新指定席位管家`), { status: 400 });
+    }
+    const adapterPath = path.join(config.toolDir || '', 'adapters', 'antigravity-seat.mjs');
+    cleanup = cleanup === true;
+    const cmd = `node ${quoteArg(adapterPath)} audit${cleanup ? ' --cleanup' : ''}`;
+    const text = `@${fagent} 【席位管家任务 · ${cleanup ? '巡检并清理残留' : '全站席位巡检'}】${reason ? reason + '。' : ''}`
+      + `请检查其余会话席位状态、核对未处理告警（wake_fail/wake_unclaimed/watch_lost/rotate_unknown/rotate_blocked）${cleanup ? '，安全归档已无绑定的 desk·/[已接班] 残留旧窗（只归档不删除）' : ''}，并记录发现的问题。\n`
+      + `请核对目标再执行以下命令，参数中的文本仅供传值。\n\`\`\`\n${cmd}\n\`\`\`\n`
+      + `请只回复巡检摘要和待处理问题，不要贴出完整会话 ID、凭据或路径。完成后重启后台守候。`;
+    const posted = postMessage({ gid: fgid, sender: 'user', text }, fagent);
+    return { delegated: true, foremanSeat: fmSeat, cleanup: !!cleanup, task: posted.tasks[0] || null, msg: posted.msg?.id || null };
+  }
+  async function getModelCatalog({ forceRefresh = false } = {}) {
+    const codex = codexSeats ? await listCodexModels({ forceRefresh }) : { models: CODEX_MODEL_PRESETS, source: 'preset' };
+    return {
+      codex,
+      antigravity: { models: ANTIGRAVITY_MODEL_CATALOG, source: 'catalog' },
+      foreman: getForemanSeat(),
+      codexSeats, antigravitySeats,
+    };
   }
 
   function testSay(seat, text) {
@@ -1789,7 +2627,7 @@ let hubLookup = null;
       const m = q('SELECT * FROM members WHERE gid=? AND agent=?').get(r.gid, r.agent); if (!m) continue;
       const st = seatStatus(m);
       const seat = `${fmtS(r.gid)}/${r.agent}`;
-      const alerted = q("SELECT 1 FROM inbox WHERE done=0 AND task=? AND kind IN ('wake_fail','wake_unclaimed','watch_lost')").get(r.id);
+      const alerted = q("SELECT 1 FROM inbox WHERE done=0 AND task=? AND kind IN ('wake_fail','wake_unclaimed','watch_lost','rotate_unknown')").get(r.id);
       const waking = q("SELECT 1 FROM wakes WHERE task=? AND status IN ('running','sent','unknown')").get(r.id);
 
       if (r.status === 'queued' && !alerted && !waking && t - r.created > C.undeliveredSec * 1000 && !['waiting', 'working', 'stuck'].includes(st.state)) {
@@ -1856,7 +2694,7 @@ let hubLookup = null;
       waitingOn: open.filter(a => a.chain && a.chain === x.chain && a.kind === 'ask').map(a => a.agent) }));
     const asks = open.filter(x => x.kind !== 'user' && !roots.some(r => r.chain && r.chain === x.chain))
       .map(x => ({ task: fmtT(x.id), agent: x.agent, by: x.by, status: x.status, msg: fmtM(x.msg), what: gist(x.msg), since: x.created, kind: x.kind }));
-    const WAKE_KINDS = ['wake_fail', 'wake_unclaimed', 'watch_lost', 'undelivered', 'stuck'];
+    const WAKE_KINDS = ['wake_fail', 'wake_unclaimed', 'watch_lost', 'undelivered', 'stuck', 'rotate_unknown', 'rotate_blocked'];
     const needYou = inbox().filter(i => i.gid === gid).map(i => ({ id: i.id, kind: i.kind, agent: i.agent, msg: i.msg, task: i.task,
       what: WAKE_KINDS.includes(i.kind) ? i.text : i.msg ? gist(parseM(i.msg), 80) : i.text, text: i.text, ts: i.ts,
       copy: i.copy || i.data?.copy || null, log: i.data?.log || null }));
@@ -1889,7 +2727,8 @@ let hubLookup = null;
   }
 
   return { db, ev, C, overview, setSeatRole, ROLE_PRESETS, teamPresets, endCollect, vqaSelfcheck, saveRecurring, deleteRecurring, runRecurring, recurSweep, hubUpdated, fileAnnotations, agents, registerAgent, retireAgent, listGroups, getGroup, createGroup, updateGroup, addMember, removeMember, joinText, hubBindings, publishHub, publishAssetEvent,
-    postMessage, listMessages, getMessage, wait, inboxFor, readTask, readSince, readMsgs, readAll, reply, join, handoff, resume, handoffText, fileInfoFor,
+    postMessage, listMessages, getMessage, wait, inboxFor, readTask, readSince, readMsgs, readAll, reply, join, handoff, resume, handoffText, fileInfoFor, assertThreadBinding, rotateSeat,
+    getForemanSeat, setForemanSeat, requestAntigravityProvision, requestSeatAudit, getModelCatalog,
     ingest, registerPath, attach, filesDir, getFile, listFiles, inbox, resolveInbox, statusText, snapshot, members, stopChain, extendChain,
     retryWake, listWakes, wakeStats, wakeSweep, maybeWake, testSay, setClientTag, clientRecord, editMessage, recallMessage, softwarePits, projectPitsOut, setHubLookup, setExpertLookup, listTodos, addTodo, updateTodo, deleteTodo, agentAddTodo,
     parseSeat, touch, checkReply, shotMentions, findDelivery, saveDelivery };

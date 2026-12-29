@@ -16,10 +16,25 @@ export function agentTools(store) {
       run: a => { const r = store.registerAgent({ name: a.name, label: a.label, client: a.client, mode: a.mode, wake: a.wake, openHint: a.open_hint, openLink: a.open_link, quotaProvider: a.quota_provider, color: a.color, wakeTimeoutSec: a.wake_timeout_sec }, { update: !!a.update }); return `已登记 ${r.name}（${r.mode}，唤醒方式 ${r.wake}${r.wake === 'E' ? '，使用固定适配器' : ''}）`; },
     },
     desk_join: {
-      description: '入群：用户把你拉进群后，用入群口令里的席位调用一次。takeover=true 表示新会话接班这个席位（结束旧窗口的守候，并返回恢复信息）。',
+      description: '入群：用户把你拉进群后，用入群口令里的席位调用一次。takeover=true 表示新会话接班这个席位（结束旧窗口的守候，并返回恢复信息）。CLI 未传 session 时采用调用方的 Codex 或 Antigravity 会话编号。',
       inputSchema: S({ seat, client: { type: 'string' }, title: { type: 'string', description: '你这个会话的标题，应为 desk·S01·群名' }, takeover: { type: 'boolean' },
-        session: { type: 'string', description: '你客户端的会话 ID（唤起方式 E 用来续接原会话；只存 ID，不存凭据）' } }, ['seat']),
-      run: a => store.join(a.seat, { client: a.client || '', title: a.title || '', takeover: !!a.takeover, session: a.session || '' }),
+        session: { type: 'string', description: '你客户端的会话 ID（唤起方式 E 用来续接原会话；只存 ID，不存凭据）' },
+        provision: { type: 'string', description: '可选：席位管家代建单号（如 P1），用于服务端事务核验防迟到覆盖' } }, ['seat']),
+      run: (a, ctx) => store.join(a.seat, { client: a.client || '', title: a.title || '', takeover: !!a.takeover, session: a.session || '', callerThreadId: ctx?.callerThreadId || '', provision: a.provision || '' }),
+    },
+    desk_rotate: {
+      description: '自接班（已启用会话管理的 Codex 席位）：可选附带接班留言，后台创建新持久会话、原子切换席位绑定并拉起桌面端接管，同时把旧会话标题标为 [已接班] 并尽力归档。受冷却期熔断保护。',
+      inputSchema: S({ seat, handoff: { type: 'string', description: '可选：顺手保存的接班留言' }, reason: { type: 'string', description: '换班原因，如 上下文接近上限' }, cwd: { type: 'string', description: '可选：新会话工作目录' } }, ['seat']),
+      run: async a => {
+        const r = await store.rotateSeat(a.seat, { by: a.seat, handoff: a.handoff || '', reason: a.reason || 'agent 主动自接班', cwd: a.cwd || '' });
+        if (r.superseded) {
+          return `本次接班在入队期间已被后续操作取代（${r.seat}）：已停止拉起已失效的新窗 ${r.newSession.slice(0, 8)} 与旧窗归档，请以当前席位绑定为准`;
+        }
+        if (r.unknown) {
+          return `接班入队结果未知（${r.seat}）：新会话 ${r.newSession}（epoch ${r.epoch}，直达 ${r.openLink}）已切绑并保留，未回滚也未归档旧会话，请先核查原单/新窗状态（${r.reason}）`;
+        }
+        return `已完成优雅自接班 ${r.seat}：新会话 ${r.newSession}（epoch ${r.epoch}，直达 ${r.openLink}，已入队${r.uriLaunched ? '并已发桌面拉起，待新窗领单确认' : '，未拉起桌面 URI'}）${r.oldSession ? `；旧会话 ${r.oldSession.slice(0, 8)}${r.oldRenamed ? ' 已标 [已接班]' : ''}${r.oldArchived ? '并归档' : r.oldArchiveLocked ? '（桌面占锁未归档）' : ''}` : ''}`;
+      },
     },
     desk_test_say: {
       description: '测试口：要模拟用户做测试时用（比如验收派活、唤起）。消息按用户的规则派活，但发送人记成「测试口（你 代发）」，不是用户本人。agent 不能用网页接口冒充用户。',

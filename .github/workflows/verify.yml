@@ -31,6 +31,8 @@ jobs:
         run: node verify.mjs
       - name: Desk CLI and MCP
         run: node agent-desk/smoke.mjs
+      - name: Seat lifecycle with simulated clients
+        run: node agent-desk/verify-lifecycle.mjs
       - name: Hub CLI and HTTP
         run: node project-hub/test/selftest.mjs
       - name: Install locked board dependencies
